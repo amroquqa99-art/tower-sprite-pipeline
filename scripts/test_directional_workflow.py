@@ -63,6 +63,29 @@ class DirectionalWorkflowTests(unittest.TestCase):
         self.assertEqual(sequence["guide_views"], ["left","front"])
         self.assertEqual([c["frames"] for c in sequence["clips"]], [8,8,8])
 
+    def test_explicit_timing_in_single_clip_requests(self):
+        english = "walk right, 6 frames at 80 ms"
+        for request, flags, expected in [
+            ("camina hacia la derecha, 6 cuadros de 80 ms", {}, (6, 80)),
+            (english, {}, (6, 80)),
+            (english, {"frames": 4}, (4, 80)),
+            (english, {"frame_ms": 120}, (6, 120)),
+            ("walk right", {}, (8, 100)),
+        ]:
+            with self.subTest(request=request, flags=flags):
+                clip, = workflow.plan_request(request, **flags)["clips"]
+                self.assertEqual((clip["action"], clip["orientation"]), ("walk", "right"))
+                self.assertEqual((clip["frames"], clip["frame_ms"]), expected)
+
+    def test_text_timing_uses_existing_limits_and_leaves_chains_alone(self):
+        for timing in ("17 frames at 80 ms", "6 frames at 81 ms", "6 frames at 1010 ms"):
+            with self.subTest(timing=timing):
+                plan = workflow.plan_request("walk right, " + timing)
+                self.assertEqual(plan.get("block_reason"), "INPUT_INVALID")
+        sequence = workflow.plan_request("walk right, 6 frames at 80 ms and then attack")
+        self.assertEqual([(c["frames"], c["frame_ms"]) for c in sequence["clips"]],
+                         [(8, 100), (8, 150)])
+
     def test_lateral_run_request_preserves_wording_loop_and_normal_generation_profile(self):
         wording = "correr de manera salvaje hacia la derecha"
         plan = workflow.plan_request(wording)

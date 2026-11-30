@@ -135,6 +135,17 @@ def plan_request(text, source_orientation=None, *, frames=None, frame_ms=None):
         clips = views.parse_request(text, source_orientation)
     except ValueError as err:
         return {'state':'NEEDS_INPUT', 'detail':str(err), 'clips':[]}
+    if len(clips) == 1:
+        timing = re.search(r"(?<![\w.,+-])([+-]?[0-9]+)\s+(?:frames?\s+at|cuadros?\s+de)\s+"
+                           r"([+-]?[0-9]+)\s*ms\b", text, re.IGNORECASE)
+        if timing:
+            try:
+                if frames is None:
+                    frames = int(timing[1])
+                if frame_ms is None:
+                    frame_ms = int(timing[2])
+            except ValueError:
+                return {'state':'BLOCKED', 'block_reason':'INPUT_INVALID', 'clips':[]}
     needed = []
     for clip in clips:
         turn = clip['action'] == 'walk_turn'
