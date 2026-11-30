@@ -1,68 +1,23 @@
 # Public roadmap
 
-This roadmap is based on development records reviewed on 26 October 2026. Entries are not release promises. “Documented” means present in the inspected project instructions or records; it does not replace a fresh test of a frozen publication snapshot.
+## Shipped on 30 November 2026
 
-## Existing documented foundation
+- Plan a single walk, lateral run, attack or walking turn from a short request. Preserve intensity, equipment, direction, frame count and timing in the working contract.
+- Register angle-specific guides for front, rear and three-quarter views. Keep the weapon in the same anatomical hand across a change of camera angle.
+- Review the raw motion and the opaque sheet before paid cleanup. Reselect existing video when a sampled sequence misses a contact or impact.
+- Compose approved walking, turning and attack clips locally. Preserve the cadence of each clip and check the two poses around each join.
+- Publish four reviewed game clips with native GIFs, lossless sheets and reproducible previews. The gallery includes the guardian and boar walks, the zombie sword strike and the wolf bite. [Try the examples](examples/README.md)
 
-- Character PNG plus action, direction, and timing as the user-facing request.
-- Provider-backed sheet and video workflows, with limited native alternatives.
-- Sprite frames, sheets, previews, and artifact-bound review.
-- Shared task-budget bookkeeping and known-job recovery.
-- Body-reference horizontal alignment that preserves vertical motion.
-- Eleven approved historical deliveries in a twelve-animation exercise.
+## Next quality milestone
 
-## Milestone 1 — Reviewable public alpha
+1. Finish the matched lateral-action pilot with a fresh equipped biped and quadruped. Use the same oriented source, timing, attempt limits and blind review for the two routes. Record first-attempt approvals, retries, unresolved cases and cost per approved delivery. Keep reserves separate from confirmed charges.
+2. Revisit the unresolved golem run in the historical twelve-case exercise. Review opposite supports, whole-body weight transfer and the last-to-first transition. Document the outcome alongside previous approvals.
+3. Expand game-size reviews of rear and three-quarter motion in both anatomies. Promote a new action/view combination when its own reviewed artifact supports it. Depth-running profiles are still a future extension.
 
-- [x] Confirm repository owner and public repository name.
-- [x] Confirm code ownership and choose the code license.
-- [x] Freeze an isolated source snapshot without changing the installed skill.
-- [x] Review every included file for credentials, personal paths, private records, third-party notices, and redistribution restrictions.
-- [x] Classify required fixtures versus development-only data; do not remove a required fixture silently.
-- [ ] Add a public visual example with a documented redistribution basis. Private artwork is excluded from the initial release.
-- [x] Reproduce dependency setup and selected offline tests from the isolated copy; verify a clean Git clone.
-- [x] Replace draft installation text with verified instructions.
-- [x] Publish English and Spanish documentation, contribution guidance, and issue templates.
-- [x] Record the exact snapshot, test environment, results, limitations, and release date.
+## Contributor checks
 
-Completion: a third party can understand the scope, run the documented offline checks, and submit a useful report without access to the maintainer's machine or private artifacts.
+- Rebuild the four licensed examples from a clean clone and report visual defects with frame numbers. [Reproduction and validation](docs/VALIDATION.md)
+- Test installation on another Windows machine and on Linux or macOS. Record the OS, tools and commands that worked.
+- Exercise engine import and playback with the PNG sheet and the same frame durations. Keep engine acceptance as a separate result.
 
-## Milestone 2 — Close the outstanding quality case
-
-- [ ] Resolve the golem run or publish the exact remaining failure as an open issue.
-- [ ] Review the whole motion, anatomy, materials, equipment scale, frame boundaries, and loop.
-- [ ] Confirm horizontal body alignment without removing vertical bounce.
-- [ ] Recheck the twelve-case matrix against explicitly stated review criteria.
-- [ ] Separate historical approvals from results verified under the current policy.
-
-Completion: evidence supports the stated outcome for each of the twelve cases. Technical tests alone cannot close this milestone.
-
-## Milestone 3 — Independent evaluation
-
-- [ ] Build a small, licensed evaluation set with new characters not used to tune the workflow.
-- [ ] Include different anatomies, long or asymmetric equipment, transparent details, and varied resolutions.
-- [ ] Record action, route, provider, cost estimate, visual criteria, and failure reasons.
-- [ ] Distinguish reproducible technical checks from human or agent visual judgments.
-- [ ] Publish limitations and representative failures alongside successes.
-
-Completion: a reader can inspect what was tested, reproduce the protocol where provider access permits, and understand what remains unknown.
-
-## Milestone 4 — Contributor experience
-
-- [ ] Validate installation on a clean Windows environment.
-- [ ] Investigate Linux and macOS support through actual checks.
-- [ ] Identify a short, deterministic offline test set.
-- [ ] Keep network or paid tests opt-in and separate from ordinary contributions.
-- [ ] Document the main entry points and the boundary between current, legacy, and experimental workflows.
-- [ ] Add narrowly scoped starter issues after checking the relevant code.
-
-## Candidate contribution topics
-
-These are candidate topics; issue creation and implementation remain separate:
-
-- Reproduce the setup guide on a clean machine.
-- Supply a small evaluation image with clear redistribution permission.
-- Improve an ambiguous review criterion with a concrete failure example.
-- Add a regression for a confirmed scale, alignment, alpha, or recovery defect.
-- Improve English/Spanish documentation consistency.
-
-Provider changes and new models should be evaluated against a concrete defect and a budget. Adding more integrations is not the initial goal.
+The open work is tracked by evidence. An offline gallery rebuild verifies the exporter. New provider comparisons require a fresh quote and an authorized budget. [Coverage](docs/STATUS.md) · [Contributing](CONTRIBUTING.md)

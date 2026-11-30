@@ -304,6 +304,27 @@ class AlignmentWorkflowTests(unittest.TestCase):
                 self.assertEqual(gif.convert('RGBA').getpixel((41,41)),(230,10,35,255))
             self.assertEqual(qa['preview']['palette_strategy'],'max_coverage')
 
+    def test_reviewed_gif_palette_can_recover_rare_png_colors_in_a_local_derivation(self):
+        import sprite_alignment_workflow as alignment
+        parent = self.generate()
+        anchors = annotate(parent, self.root / 'anchors.json')
+        observation = json.loads(anchors.read_text())
+        observation['gif_palette'] = 'max_coverage'
+        anchors.write_text(json.dumps(observation))
+        derived = alignment.align_manifest(parent['run_manifest'], anchors, output_root=self.root / 'derived')
+        self.assertEqual(derived['state'], 'READY_FOR_VISUAL_REVIEW')
+        manifest = json.loads(Path(derived['run_manifest']).read_text())
+        self.assertEqual(manifest['request']['alignment_codec_version'], 2)
+        self.assertEqual(alignment.verify_alignment(manifest)['alignment_codec_version'], 2)
+        qa = json.loads(Path(manifest['artifact_paths']['qa_report']).read_text())
+        self.assertEqual(qa['preview']['palette_strategy'], 'max_coverage')
+
+        observation['gif_palette'] = 'unrecognized'
+        anchors.write_text(json.dumps(observation))
+        refused = alignment.align_manifest(parent['run_manifest'], anchors, output_root=self.root / 'invalid')
+        self.assertEqual(refused['block_reason'], 'ALIGNMENT_ANNOTATIONS_INVALID')
+        self.assertFalse((self.root / 'invalid').exists())
+
     def test_new_codec_version_is_sealed_and_version_tamper_blocks(self):
         d=aligned(self.generate(),self.root);p=Path(d['run_manifest']);m=json.loads(p.read_text())
         original=p.read_bytes()

@@ -223,6 +223,138 @@ const FLF='fal-ai/wan-flf2v';
 const ENDPOINT_ROLES=['pose_edit','video_ab','video_ba','cleanup'];
 const endpointModel=role=>role==='pose_edit'?'fal-ai/nano-banana-2/edit':role==='cleanup'?MODEL:FLF;
 const encoded=value=>Buffer.from(JSON.stringify(value,(_,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.entries(v).sort(([a],[b])=>a<b?-1:a>b?1:0)):v,2)+'\n');
+
+const VIEW_H3 = 'minimax/h3-max/image-to-video';
+function directionalFixture(t, turn = true) {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'directional-h3-'));
+  t.after(() => fs.rmSync(temp, {recursive:true, force:true}));
+  const run = path.join(temp, 'run'), attempt = path.join(run, 'attempt-01'), dir = path.join(attempt, 'primary');
+  fs.mkdirSync(dir, {recursive:true});
+  function imageAt(target, label, prepared = false) {
+    const bytes = Buffer.concat([png(), Buffer.from(label)]);
+    if (prepared) { bytes.writeUInt32BE(1024, 16); bytes.writeUInt32BE(1024, 20); }
+    fs.writeFileSync(target, bytes);
+    return {path:target, sha256:hash(bytes)};
+  }
+  const original = imageAt(path.join(run,'source.png'), 'canonical');
+  const viewA = imageAt(path.join(run,'view-start.png'), 'reviewed A');
+  const viewB = turn ? imageAt(path.join(run,'view-end.png'), 'reviewed B') : null;
+  const source = imageAt(path.join(attempt,'prepared-source.png'), 'prepared A', true);
+  const end = turn ? imageAt(path.join(attempt,'prepared-end.png'), 'prepared B', true) : null;
+  const context = {task_ref:{schema:'sprite_task_ref_v1', task_id:'task', task_manifest:path.join(temp,'task.json'),
+    authorization_sha256:'a'.repeat(64), target_id:'target'}, run_manifest:path.join(run,'run-manifest.json'),
+    run_id:'run', attempt_id:'run:attempt-01', operation_id:'run:attempt-01:primary'};
+  const request = {route:'video', action:turn?'walk_turn':'walk', orientation:'front', loop:!turn, pixel_art:true,
+    task_ref:context.task_ref, motion_profile:{schema:'directional_action_v1'},
+    ...(turn?{start_orientation:'left'}:{}), view_guides:{original_sha256:original.sha256,
+      start:{sha256:viewA.sha256, orientation:turn?'left':'front'}, ...(turn?{end:{sha256:viewB.sha256,orientation:'front'}}:{})}};
+  const scope = {run_id:'run', source:original, request, authorization:{request_authorized:true, max_cost_usd:1}};
+  const seal = hash(encoded(scope));
+  fs.writeFileSync(path.join(run, 'scope.json'), encoded(scope));
+  fs.writeFileSync(path.join(run, 'scope.sha256'), seal+'\n');
+  const manifest = {schema_version:3, mode:'whole_sheet', ...scope, authorization_scope_sha256:seal,
+    attempts:[{attempt_id:context.attempt_id, index:1, prepared:{...source,original_sha256:viewA.sha256},
+      ...(turn?{prepared_end:{...end,original_sha256:viewB.sha256}}:{})}]};
+  fs.writeFileSync(context.run_manifest, encoded(manifest));
+  const config = {schema_version:3, model:VIEW_H3, source, ...(turn?{end_source:end}:{}),
+    input:{prompt:'Follow both gait supports',duration:5,resolution:'768P',prompt_expansion_mode:'balanced',
+      enable_safety_checker:true,sync_mode:false,end_image_same_as_start:!turn},
+    authorization:{request_authorized:true, scope_sha256:seal, task_context:context}, max_cost_usd:1};
+  fs.writeFileSync(path.join(dir, 'config.json'), encoded(config));
+  return {dir,run,context,config,manifest,viewA,viewB,end};
+}
+
+function directionalPrice(c) {
+  return runCommand('pricing',c.dir,{key:'fixture',now:()=>NOW,fetchImpl:async url=>
+    String(url).startsWith('https://api.fal.ai/')?json({prices:[{endpoint_id:VIEW_H3,currency:'USD',unit:'seconds',unit_price:.0125}]}):
+      new Response('<html><head><link rel="canonical" href="https://fal.ai/models/minimax/h3-max/image-to-video"></head><body><p>Video costs $0.0125 per second at 480p, $0.02 per second at 768p.</p></body></html>')});
+}
+
+test('reviewed H3 sends both exact guided images, recovers known ID and keeps marked UNKNOWN off the network',async t=>{
+  for (const turn of [true, false]) {
+    const c = directionalFixture(t, turn);
+    const quoted = await directionalPrice(c);
+    assert.equal(quoted.state, 'PRICED');
+    assert.equal(quoted.quote.estimated_cost_usd_decimal, '0.12');
+    const observed = [];
+    const fetchImpl = async (url, init) => {
+      observed.push([init.method, String(url)]);
+      if (init.method === 'GET') return json({status:'IN_QUEUE'});
+      const body = JSON.parse(init.body);
+      const data = file => 'data:image/png;base64,'+fs.readFileSync(file).toString('base64');
+      assert.equal(body.image_url, data(c.config.source.path));
+      assert.equal(body.end_image_url, turn ? data(c.end.path) : body.image_url);
+      assert.equal(body.end_image_same_as_start, undefined);
+      return json({request_id:'known-view'});
+    };
+    const opts = {key:'fixture',now:()=>NOW+1,fetchImpl};
+    const first = await runCommand('execute', c.dir, {...opts,taskBridge:bridge(c)});
+    assert.equal(first.state, 'IN_QUEUE');
+    const second = await runCommand('execute', c.dir, {...opts,taskBridge:bridge(c,{id:'known-view',started:true})});
+    assert.equal(second.request_id, 'known-view');
+    assert.deepEqual(observed.map(call=>call[0]), ['POST','GET','GET']);
+    fs.appendFileSync(c.config.source.path, 'modified');
+    assert.equal((await runCommand('execute',c.dir,{...opts,taskBridge:bridge(c,{id:'known-view',started:true})})).request_id, 'known-view');
+    assert.equal(observed.length, 3);
+    const unknown = directionalFixture(t, turn);
+    const uncertain = await runCommand('execute',unknown.dir,{...opts,taskBridge:bridge(unknown,{started:true})});
+    assert.equal(uncertain.state, 'SUBMISSION_STATUS_UNKNOWN');
+    assert.equal(observed.length, 3);
+  }
+});
+
+test('directional primary pricing blocks missing, reordered, changed or duplicated guides before any price GET',async t=>{
+  const changes = [c=>{delete c.config.end_source;}, c=>{c.config.end_source=c.config.source;},
+    c=>{[c.config.end_source,c.config.source]=[c.config.source,c.config.end_source];},
+    c=>{c.config.input.end_image_same_as_start=true;}, c=>{delete c.config.authorization.task_context;},
+    c=>fs.appendFileSync(c.viewB.path,'changed'), c=>fs.appendFileSync(c.end.path,'replaced'),
+    c=>{c.manifest.attempts[0].prepared_end.original_sha256=c.viewA.sha256;}];
+  for (const change of changes) {
+    const c = directionalFixture(t); change(c);
+    fs.writeFileSync(path.join(c.dir,'config.json'), encoded(c.config));
+    fs.writeFileSync(c.context.run_manifest, encoded(c.manifest));
+    let calls=0;
+    const result=await runCommand('pricing',c.dir,{key:'fixture',fetchImpl:async()=>{calls++;}});
+    assert.equal(result.state,'BLOCKED');
+    assert.equal(calls,0);
+  }
+});
+
+test('directional source drift during the marker callback prevents the paid POST and leaves an UNKNOWN marker',async t=>{
+  for (const turn of [true,false]) {
+    const c=directionalFixture(t,turn);
+    assert.equal((await directionalPrice(c)).state,'PRICED');
+    const file=(turn?c.end:c.viewA).path, original=fs.readFileSync(file);
+    let posts=0;
+    const opts={key:'fixture',now:()=>NOW+1,fetchImpl:async()=>{posts++;}};
+    const taskBridge=bridge(c,{hook:command=>{if(command==='before-submit')fs.appendFileSync(file,'late drift');}});
+    assert.equal((await runCommand('execute',c.dir,{...opts,taskBridge})).state,'BLOCKED');
+    assert.equal(posts,0);
+    fs.writeFileSync(file,original);
+    assert.equal((await runCommand('execute',c.dir,{...opts,taskBridge:bridge(c,{started:true})})).state,'SUBMISSION_STATUS_UNKNOWN');
+    assert.equal(posts,0);
+  }
+});
+
+test('Nano accepts square 2K single-pose pricing only for a managed configuration',async t=>{
+  for(const managed of [true,false]){
+    const c=fixture();
+    t.after(()=>fs.rmSync(c.dir,{recursive:true,force:true}));
+    const model='fal-ai/nano-banana-2/edit';
+    c.config.model=model;
+    c.config.input={prompt:'One front pose',resolution:'2K',aspect_ratio:'1:1',num_images:1,output_format:'png',
+      limit_generations:true,enable_web_search:false};
+    if(!managed)delete c.config.authorization.task_context;
+    fs.writeFileSync(path.join(c.dir,'config.json'),encoded(c.config));
+    let calls=0;
+    const r=await runCommand('pricing',c.dir,{key:'fixture',now:()=>NOW,fetchImpl:async url=>{
+      calls++;
+      return String(url).startsWith('https://api.fal.ai/')?json({prices:[{endpoint_id:model,currency:'USD',unit:'image',unit_price:.1}]}):new Response(nanoHtml());
+    }});
+    assert.equal(r.state,managed?'PRICED':'BLOCKED');
+    assert.equal(calls,managed?2:0);
+  }
+});
 // Exact public official OpenAPI snapshots reviewed 2026-10-25, embedded for offline portability.
 const ENDPOINT_SCHEMAS={'fal-ai/wan-flf2v':inflateSync(Buffer.from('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','base64')),'fal-ai/nano-banana-2/edit':inflateSync(Buffer.from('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','base64')),'fal-ai/ideogram/remove-background':inflateSync(Buffer.from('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','base64'))};
 function endpointPng(width=2048,height=2048,salt=0){const b=png();b.writeUInt32BE(width,16);b.writeUInt32BE(height,20);b[32]=salt;return b;}

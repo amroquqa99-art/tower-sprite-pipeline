@@ -1,16 +1,27 @@
 ---
 name: tower-sprite-pipeline
-description: Use when a supplied isolated character PNG needs one directional sprite animation, including walk, run, idle, attack, hit, death, or flight.
+description: Use when a character PNG needs a directional walk, run, attack, walking turn or sequence of sprite clips, or an existing sprite GIF needs a local equipment or appearance repair.
 ---
 
 # Tower Sprite Pipeline
 
 ## Purpose
 
-Create one action in one orientation from a supplied isolated PNG. A natural request activates the skill; `$tower-sprite-pipeline` is optional. Keep outputs outside the game project. Technical assembly requires agent visual review before delivery; user acceptance and Unity validation remain separate.
+Create the requested action or sequence from a supplied isolated PNG. A natural request activates the skill; `$tower-sprite-pipeline` is optional. Keep outputs outside the game project. Technical assembly requires agent visual review before delivery; user acceptance and Unity validation remain separate.
+
+Always preserve the visual style of the user's original PNG through guides, animation, retouching and export. At native size, identify a distinctive character feature and a material sample. Carry their contour, palette, local contrast and mark size into each new view. A reviewed clip shows how those features move. The original defines how they are drawn, including sharp pixel clusters or soft transitions when present. Record the observations in `subject.appearance` on supported new profiles and in the guide brief.
+
+The [reviewed examples](examples/README.md) include two walk sources, two frontal attacks, game-size previews and the actual exported GIFs and sheets. For command-line planning, pass a requested non-default frame count and duration as numeric `--frames` and `--frame-ms` arguments.
 
 ## Route
 
+- For a frontal, rear or three-quarter walk or attack, a walking turn, or a sequence such as «camina de perfil, gira hacia mí y ataca», follow [directional views and sequences](references/directional-views.md). Plan the requested clips and reuse reviewed angle-specific guides. A standalone walk, turn or attack produces one clip. The turn binds two poses and the sequence preview reuses approved clips at their own game timing.
+
+- When the user requests a local repair of one rigid item in an existing GIF, keep the chosen animation and the original character PNG. Follow [local rigid equipment repair](references/local-rigid-equipment.md) to replace the part, verify its visible size in every decoded frame and review the new derivative before export.
+
+- For a local appearance correction on accepted motion, follow the [bounded retouch and decoded-frame checks](references/directional-views.md#retoque-local-con-movimiento-aprobado). Keep a separate copy. Track the feature with its pose, retain each frame's alpha, and compare the pixels outside the reviewed region in both the PNGs and the decoded GIF.
+
+- For an explicit ChatGPT GIF request or a GIF already downloaded from ChatGPT, read [manual-chatgpt-gif.md](references/manual-chatgpt-gif.md). Import the actual animation offline. Use the original PNG as the reference and keep the raw GIF and derived artifacts separate. An explicit ChatGPT-only or no-extra-spend scope does not authorize a paid provider fallback.
 - For an explicit native/no-fal biped walk or planted attack left or right, with authorization covering local motion construction, read [native-articulated-workflow.md](references/native-articulated-workflow.md). It supports eight frames built from native/source art and local articulation, followed by artifact-bound review and export. Preserving dimensions alone does not justify replacing a whole-body attack with an isolated arm swing. The agent prepares layers and evidence from the user's PNG; a prepared sheet is not required. The attack profile requires both feet planted and one strike followed by recovery; it does not cover lunges, jumps or quadruped attacks.
 - For an explicit native/no-fal lateral pixel-art quadruped run, with authorization covering native pose construction and local assembly, read [native-sprite-sheet-workflow.md](references/native-sprite-sheet-workflow.md). This native facade supports eight frames and two four-phase strides. Keep an explicit fal choice on fal. Unsupported native actions/views require an honest limitation; never silently call fal in a no-fal task or use the quadruped profile for a biped.
 - For other new isolated PNG animations, read [generic-sprite-sheet-workflow.md](references/generic-sprite-sheet-workflow.md) and use the v3 fal facade. Reuse the supplied image and explicit context. For animation inputs, ask only for a missing action or orientation; ask for the source only when no single supplied image can be identified. State defaults as information, not as a form. Resolve a genuinely missing authorization only as described below. Keeping fal available alone does not authorize paid fallback in a native-only task.
@@ -20,6 +31,10 @@ Create one action in one orientation from a supplied isolated PNG. A natural req
 Permission to clean alpha edges covers that correction only. Permission to center the body covers X-only translation only. Neither authorizes reconstructing motion or switching a requested fal video to local articulation. For a new request without an explicit native/no-fal choice, use the generic route; limited local cleanup permission does not change that selection. Reuse a prior explicit construction authorization only within its stated scope.
 
 The request and its current-session authorization cover the bounded operation. Reuse them for live price refresh, a known-ID resume and an in-scope bounded revision; do not ask for the same permission again. New managed generation uses [task-budget-and-corrections.md](references/task-budget-and-corrections.md): the agent resolves the shared task, keeps prior exposure/attempts and provides its real context to the facade. A new run or prompt does not reset the budget. Never ask the user for a guide, task/run ID, request JSON, interpreter path, backend choice, or the legacy five-field form for a new v3 request.
+
+For new lateral walks, runs and attacks, retain the full action wording. Inspect the original PNG for anatomy, grip and two scale references before composing the prompt. For a generic attack, choose one movement supported by that character. The agent supplies these observations. On a profiled video, inspect the raw motion and the selected frames before releasing cleanup. A different selection of the same raw video costs zero provider calls. See [lateral action review](references/lateral-action-review.md) for the commands and the staged pilot routes.
+
+When a new primary sprite sheet needs background removal, inspect the original cells and play their preview at the requested cadence before releasing cleanup. Record a visible defect against its frame numbers. If separating the background could resolve an ambiguous outline, record the affected cells for review on the cleaned delivery. Follow [reviewing an opaque sheet](references/generic-sprite-sheet-workflow.md#reviewing-an-opaque-sheet).
 
 ## Runtime and secrets
 
@@ -39,10 +54,20 @@ Before a paid generation/edit reuses a generated guide, inspect the actual guide
 
 On `READY_FOR_VISUAL_REVIEW`, inspect the source, sheet, all frames and GIF. Record the artifact-bound visual review using the reference's `review` command. Compare stable anatomical anchors (such as head and torso), including the last-to-first transition. Silhouette-area flags require explicit findings; equal canvas dimensions, a shared resize factor or no flags do not prove consistent character size.
 
+For source-sized output, measure two corresponding lengths in the original PNG and the game frames at comparable angles. Include a rigid equipment dimension when visible. If both lengths shrink together, compare the raw video and the assembly scale before requesting another generation.
+
+For an equipped walk or run, identify the gripping hand and follow the free wrist relative to the pelvis across both supports and the last-to-first transition. On a one-handed biped carry, record the free arm in the source profile. If the user specifies a rigid dimension for every frame, record the part, measurement axis and requested pixel precision before generation. In the raw selection check that both ends can be seen. Measure the decoded delivery and record occlusions in the grip and free wrist. See [measured equipment and the verified guardian walk](references/lateral-action-review.md#measured-equipment).
+
+During every test, keep a short observation with the run artifacts. Identify the input and the phase or frame examined, the visible result, and the stage where it first appears. For a correction, retain the before and after evidence at the same scale or cadence and record any provider calls it required. Record a working result as a control. Mark an unconfirmed cause as pending until the source, video, selection or exported frames distinguish it.
+
+Keep the user's feedback per clip and exact artifact set with the run. On a partial rejection, retain the accepted clips, record the requested improvement and compare the replacement at game speed. A past agent PASS is insufficient for reusing a clip the user found stiff. For a walk, inspect transfer of weight and movement of the torso and attached equipment relative to each other across opposite contacts. Use archived source video when it contains a better stride. For replacement in a sequence, see [preserving the accepted frames](references/directional-views.md#corregir-un-clip-de-una-secuencia).
+
+Before reusing a new view as an identity reference, compare a native-size crop of a distinctive feature and a nearby material with the original PNG and accepted clip. For a visible face, check the eye sockets, jaw shape, teeth and intended expression at rest, during the turn and at peak action. For a covered head or rear view, choose visible markings. Compare the guide, raw motion, exported PNG and decoded GIF to locate any change in drawing, texture or expression. Track approval of motion separately from approval of appearance. See the [cross-view appearance review](references/directional-views.md#identidad-y-textura-entre-vistas).
+
 For native action planning and review, read [native-motion-review.md](references/native-motion-review.md). Validate opposite key poses before spending on intermediates. Held equipment requires explicit hand/grip attachment, rigidity and cyclic trajectory evidence; general notes saying "smooth motion" are insufficient. These are agent review requirements; the diagnostic helper measures annotated pixels and does not grant automatic approval.
 
 A confirmed change in character size/proportions, wrong direction, clipping or broken action/loop is a failed check: record `VISUAL_REJECTED`. Do not deliver a known defective sheet/GIF as the completed result with a disclaimer, nor fix scale by blindly equalizing silhouette heights. Retained artifacts may be shown only as explicitly rejected diagnostic evidence. A rejected run requires correction within existing authorization or an honest blocked outcome.
 
-Only `READY_FOR_DELIVERY` with `delivery_allowed: true` permits `export`. Deliver the verified export with concrete agent findings. The agent performs this review without asking the user to approve technical quality. It does not establish user acceptance, actual billing or Unity readiness.
+For the v3 workflow, only `READY_FOR_DELIVERY` with `delivery_allowed: true` permits `export`. A local rigid-item correction has its own evidence-bound `LOCAL_EDIT_READY_FOR_DELIVERY` gate. Deliver the verified export with concrete agent findings. The agent performs this review without asking the user to approve technical quality. It does not establish user acceptance, actual billing or Unity readiness.
 
 Keep `SUBMISSION_STATUS_UNKNOWN` non-resubmittable. Same-manifest managed recovery may discover an ID that became durable in Node after the facade recorded UNKNOWN; the existing marker still prevents another POST. Without a recoverable ID, preserve uncertainty. Resume known pending requests through their recorded identity. A terminal cycle-quality rejection may use `revise` with concrete feedback and its structured correction while the shared cap and strategy limit allow it; never revise unknown or pending work. Technical cycle evidence is not an invented artistic failure.

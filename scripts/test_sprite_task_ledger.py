@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import sys
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -38,6 +38,16 @@ def reprice_contender(manifest, run, operation, gate, result):
     try:
         child.reprice_plan(manifest, run, 'a1' if run == 'r1' else 'a2', [operation])
         result.put('repriced')
+    except child.WorkflowError as exc:
+        result.put(exc.code)
+
+
+def budget_increase_contender(manifest, authorization, gate, result):
+    import sprite_task_ledger as child
+    gate.wait(15)
+    try:
+        child.increase_budget(manifest, authorization)
+        result.put('increased')
     except child.WorkflowError as exc:
         result.put(exc.code)
 
@@ -132,6 +142,337 @@ class LedgerTests(unittest.TestCase):
 
     def test_missing_module_is_real_red(self):
         self.assertEqual('0', ledger.inspect_task(self.manifest)['reserved_total_usd'])
+
+    def budget_authorization(self, increase_id='synthetic-increase-1', expected='1', cap='1.5', **changes):
+        state = ledger.inspect_task(self.manifest)
+        return dict(dict(schema='sprite_budget_increase_v1', increase_id=increase_id, task_id=state['task_id'],
+                         authorization_sha256=state['authorization_sha256'], expected_cap_usd=expected,
+                         cap_usd=cap, evidence_ref='SYNTHETIC fixture only; no human consent'), **changes)
+
+    def test_budget_increase_preserves_manifest_and_history_and_uses_effective_cap(self):
+        self.assertTrue(callable(getattr(ledger, 'increase_budget', None)),
+                        'append-only increase_budget public API is missing')
+        self.prepare()
+        self.reserve([self.op(amount='.8')])
+        self.run_bind('r2', 'golem')
+        other = self.attempt('r2', 'b1')
+        before = ledger.inspect_task(self.manifest)
+        manifest_bytes = Path(self.manifest).read_bytes()
+        events = {path.name: path.read_bytes() for path in (Path(self.manifest).parent / 'events').iterdir()}
+        self.blocked('TASK_BUDGET_EXCEEDED', self.reserve, [self.op('op2', '.5')], 'r2', other)
+        authorization = self.budget_authorization()
+        self.assertEqual(authorization, ledger.increase_budget(self.manifest, authorization))
+        after = ledger.inspect_task(self.manifest)
+        for key in ('authorization', 'authorization_sha256', 'targets', 'runs', 'strategies', 'attempts', 'operations', 'imports'):
+            self.assertEqual(before[key], after[key], key)
+        self.assertEqual(manifest_bytes, Path(self.manifest).read_bytes())
+        for name, content in events.items():
+            self.assertEqual(content, (Path(self.manifest).parent / 'events' / name).read_bytes())
+        self.assertEqual('1', after['authorization']['cap_usd'])
+        self.reserve([self.op('op2', '.5')], 'r2', other)
+        state = ledger.inspect_task(self.manifest)
+        self.assertEqual(('1.5', '1.3', '0.2'), tuple(state[key] for key in
+                         ('cap_usd', 'reserved_total_usd', 'available_estimate_usd')))
+        self.blocked('TASK_BUDGET_EXCEEDED', ledger.reprice_plan, self.manifest, 'r2', 'b1',
+                     [self.op('op2', '.8', quote_sha256='d' * 64)])
+
+    def test_budget_increase_closed_validation_and_failed_calls_do_not_write(self):
+        valid = self.budget_authorization()
+        invalid = [(dict(valid, schema='unknown'), 'TASK_SCHEMA_INVALID'),
+                   (dict(valid, approved=True), 'TASK_SCHEMA_INVALID'),
+                   (dict(valid, evidence_ref=' '), 'TASK_SCHEMA_INVALID'),
+                   (dict(valid, increase_id=''), 'TASK_SCHEMA_INVALID'),
+                   (dict(valid, increase_id='x' * 4097), 'TASK_SCHEMA_INVALID'),
+                   (dict(valid, evidence_ref='x' * 4097), 'TASK_SCHEMA_INVALID'),
+                   (dict(valid, task_id='other-task'), 'TASK_BUDGET_AUTHORIZATION_MISMATCH'),
+                   (dict(valid, authorization_sha256=H), 'TASK_BUDGET_AUTHORIZATION_MISMATCH'),
+                   (dict(valid, authorization_sha256='invalid'), 'TASK_SCHEMA_INVALID'),
+                   (dict(valid, cap_usd='1'), 'TASK_SCHEMA_INVALID'),
+                   (dict(valid, cap_usd='.9'), 'TASK_SCHEMA_INVALID'),
+                   (dict(valid, expected_cap_usd='.9'), 'TASK_BUDGET_CAP_STALE')]
+        for field in valid:
+            missing = dict(valid)
+            missing.pop(field)
+            invalid.append((missing, 'TASK_SCHEMA_INVALID'))
+        for field in ('cap_usd', 'expected_cap_usd'):
+            for amount in (True, False, 1.5, 'NaN', 'Infinity', '-.1', '1e101', [], None, '9' * 257):
+                invalid.append((dict(valid, **{field: amount}), 'TASK_SCHEMA_INVALID'))
+        before = self.history_files()
+        for authorization, code in invalid:
+            with self.subTest(authorization=authorization, code=code):
+                self.blocked(code, ledger.increase_budget, self.manifest, authorization)
+                self.assertEqual(before, self.history_files())
+
+    def test_budget_increase_normalized_retry_conflict_and_stale_after_unrelated_events(self):
+        first = self.budget_authorization('z-first', '1.000', Decimal('1.5000'))
+        normalized = dict(first, expected_cap_usd='1', cap_usd='1.5')
+        self.assertEqual(normalized, ledger.increase_budget(self.manifest, first))
+        before = self.history_files()
+        self.assertEqual(normalized, ledger.increase_budget(self.manifest, dict(first, expected_cap_usd=1, cap_usd='15e-1')))
+        self.assertEqual(before, self.history_files())
+        self.run_bind()
+        self.strategy = self.attempt()
+        second = self.budget_authorization('a-second', '1.5', '2')
+        ledger.increase_budget(self.manifest, second)
+        before = self.history_files()
+        self.assertEqual(normalized, ledger.increase_budget(self.manifest, first))
+        for changed in (dict(first, cap_usd='1.6'), dict(first, evidence_ref='SYNTHETIC other evidence'),
+                        dict(first, expected_cap_usd='.9')):
+            self.blocked('TASK_BUDGET_INCREASE_CONFLICT', ledger.increase_budget, self.manifest, changed)
+        self.blocked('TASK_BUDGET_CAP_STALE', ledger.increase_budget, self.manifest,
+                     self.budget_authorization('fresh-id-stale-cap', '1.5', '2.5'))
+        self.assertEqual(before, self.history_files())
+        state = ledger.inspect_task(self.manifest)
+        self.assertEqual('2', state['cap_usd'])
+        self.assertEqual({'z-first': normalized, 'a-second': second}, state['budget_increases'])
+        self.reserve([self.op(amount='1.75')])
+        self.assertEqual('0.25', ledger.inspect_task(self.manifest)['available_estimate_usd'])
+        events = sorted((Path(self.manifest).parent / 'events').glob('*.json'))
+        self.assertEqual(normalized, json.loads(events[0].read_text())['payload']['authorization'])
+
+    def test_budget_increase_huge_decimals_do_not_round_normalization_or_effective_cap(self):
+        initial = '9' * 120 + '0' * 100
+        self.manifest = self.create(initial)
+        first, second = initial[:-1] + '1', initial[:-1] + '2'
+        with localcontext() as context:
+            context.prec = 6
+            auth = self.budget_authorization('z-high', initial, first + '.0000')
+            self.assertEqual(first, ledger.increase_budget(self.manifest, auth)['cap_usd'])
+            auth2 = self.budget_authorization('a-higher', first, second)
+            ledger.increase_budget(self.manifest, auth2)
+            state = ledger.inspect_task(self.manifest)
+            self.assertEqual(second, state['cap_usd'])
+            self.assertEqual(second, state['available_estimate_usd'])
+            self.assertEqual(first, ledger.increase_budget(self.manifest, auth)['cap_usd'])
+
+    def test_budget_increase_max_input_cap_formats_fractional_available_without_input_bound(self):
+        self.prepare()
+        self.reserve([self.op(amount='.1')])
+        cap = '9' * 256
+        auth = self.budget_authorization(cap=cap)
+        ledger.increase_budget(self.manifest, auth)
+        before = self.history_files()
+        with localcontext() as context:
+            context.prec = 6
+            state = ledger.inspect_task(self.manifest)
+        self.assertEqual(cap, state['cap_usd'])
+        self.assertEqual('9' * 255 + '8.9', state['available_estimate_usd'])
+        self.assertEqual('0.1', state['reserved_total_usd'])
+        self.assertEqual(auth, ledger.increase_budget(self.manifest, auth))
+        self.assertEqual(before, self.history_files())
+        self.assertEqual(state, ledger.inspect_task(self.manifest))
+        self.blocked('TASK_SCHEMA_INVALID', ledger.increase_budget, self.manifest,
+                     self.budget_authorization('synthetic-too-long', cap, '9' * 257))
+        self.assertEqual(before, self.history_files())
+
+    def test_budget_increase_derived_reservation_total_and_reprice_exceed_input_length(self):
+        cap = '9' * 256
+        integer = '9' * 255 + '8'
+        ledger.increase_budget(self.manifest, self.budget_authorization(cap=cap))
+        self.prepare()
+        primary = self.op(amount=integer)
+        cleanup = self.op('cleanup', '.1', kind='alpha_edge_cleanup')
+        result = self.reserve([primary, cleanup])
+        self.assertEqual(integer + '.1', result['newly_reserved_usd'])
+        self.assertEqual(integer + '.1', ledger.inspect_task(self.manifest)['reserved_total_usd'])
+        self.assertEqual('0.9', ledger.inspect_task(self.manifest)['available_estimate_usd'])
+        result = ledger.reprice_plan(self.manifest, 'r1', 'a1',
+                                    [primary, self.op('cleanup', '.2', kind='alpha_edge_cleanup', quote_sha256='d' * 64)])
+        self.assertEqual('0.1', result['newly_reserved_usd'])
+        state = ledger.inspect_task(self.manifest)
+        self.assertEqual(integer + '.2', state['reserved_total_usd'])
+        self.assertEqual('0.8', state['available_estimate_usd'])
+        before = self.history_files()
+        self.blocked('TASK_SCHEMA_INVALID', ledger.reprice_plan, self.manifest, 'r1', 'a1',
+                     [self.op(amount='9' * 257), cleanup])
+        self.assertEqual(before, self.history_files())
+
+    def test_budget_increase_reprice_formats_long_derived_delta_exactly(self):
+        self.prepare()
+        self.reserve([self.op(amount='.1'), self.op('cleanup', '.1', kind='alpha_edge_cleanup')])
+        cap = '9' * 256
+        integer = '9' * 255 + '8'
+        ledger.increase_budget(self.manifest, self.budget_authorization(cap=cap))
+        result = ledger.reprice_plan(self.manifest, 'r1', 'a1',
+                                    [self.op(amount=integer, quote_sha256='d' * 64),
+                                     self.op('cleanup', '.3', kind='alpha_edge_cleanup', quote_sha256='e' * 64)])
+        self.assertEqual(integer + '.1', result['newly_reserved_usd'])
+        state = ledger.inspect_task(self.manifest)
+        self.assertEqual(integer + '.3', state['reserved_total_usd'])
+        self.assertEqual('0.7', state['available_estimate_usd'])
+
+    def test_budget_increase_retains_unknown_and_cannot_reopen_submission(self):
+        self.prepare()
+        self.reserve([self.op(amount='.8')])
+        ledger.mark_submission(self.manifest, 'op1')
+        before = ledger.inspect_task(self.manifest)
+        ledger.increase_budget(self.manifest, self.budget_authorization())
+        after = ledger.inspect_task(self.manifest)
+        self.assertEqual(before['operations'], after['operations'])
+        self.assertEqual(before['uncertainty'], after['uncertainty'])
+        self.assertEqual(('0.8', '0.7'), (after['reserved_total_usd'], after['available_estimate_usd']))
+        self.blocked('TASK_SUBMISSION_UNRESOLVED', ledger.mark_submission, self.manifest, 'op1')
+        self.blocked('TASK_OPERATION_NOT_RELEASABLE', ledger.release_unsubmitted, self.manifest, 'op1', 'synthetic')
+        self.run_bind('r2')
+        self.blocked('TASK_SUBMISSION_UNRESOLVED', self.attempt, 'r2', 'b1')
+
+    def test_budget_increase_preserves_rejected_exhausted_strategy_and_reviews(self):
+        self.run_bind()
+        self.strategy = self.attempt(limit=1)
+        self.reserve()
+        ledger.record_review(self.manifest, 'r1', 'a1', 'reject', ['motion: pauses'], 'SYNTHETIC frame')
+        before = ledger.inspect_task(self.manifest)
+        ledger.increase_budget(self.manifest, self.budget_authorization())
+        after = ledger.inspect_task(self.manifest)
+        for key in ('strategies', 'attempts', 'operations'):
+            self.assertEqual(before[key], after[key])
+        self.blocked('TASK_STRATEGY_EXHAUSTED', self.attempt, 'r1', 'a2', limit=1,
+                     correction=dict(defect='motion: pauses', plan='continuous synthetic gait', evidence='synthetic frame'))
+        self.blocked('TASK_ATTEMPT_CLOSED', ledger.mark_submission, self.manifest, 'op1')
+
+    def test_budget_increase_pending_history_rejected_and_complete_history_preserved(self):
+        bundle = self.history_bundle()
+        self.history_task(bundle)
+        auth = self.budget_authorization()
+        before = self.history_files()
+        self.blocked('TASK_HISTORY_REQUIRED', ledger.increase_budget, self.manifest, auth)
+        self.assertEqual(before, self.history_files())
+        ledger.import_task_history(self.manifest, bundle)
+        before = ledger.inspect_task(self.manifest)
+        files = self.history_files()
+        ledger.increase_budget(self.manifest, auth)
+        after = ledger.inspect_task(self.manifest)
+        for key in ('historical_import', 'history_status', 'historical_attempts', 'imports', 'history_blocked_targets'):
+            self.assertEqual(before[key], after[key])
+        for path, content in files.items():
+            if Path(path).name != 'head.json':
+                self.assertEqual(content, Path(path).read_bytes())
+        self.run_bind()
+        self.blocked('TASK_HISTORY_MECHANISM_CLOSED', self.attempt)
+
+    def test_budget_increase_legacy_shape_and_read_only_head_lag_recovery(self):
+        legacy = ledger.inspect_task(self.manifest)
+        self.assertNotIn('budget_increases', legacy)
+        head = Path(self.manifest).parent / 'head.json'
+        old_head = head.read_bytes()
+        auth = self.budget_authorization()
+        ledger.increase_budget(self.manifest, auth)
+        final_head = head.read_bytes()
+        head.write_bytes(old_head)
+        before = self.history_files()
+        state = ledger.inspect_task(self.manifest)
+        self.assertTrue(state['recovery_required'])
+        self.assertEqual('1.5', state['cap_usd'])
+        self.assertEqual(before, self.history_files())
+        self.blocked('TASK_BUDGET_CAP_STALE', ledger.increase_budget, self.manifest,
+                     dict(auth, increase_id='synthetic-stale-new-id'))
+        self.assertEqual(before, self.history_files())
+        ledger.increase_budget(self.manifest, auth)
+        self.assertEqual(final_head, head.read_bytes())
+        self.assertEqual(1, ledger.inspect_task(self.manifest)['sequence'])
+
+    def budget_race(self, actions):
+        context = multiprocessing.get_context('spawn')
+        gate, queue = context.Event(), context.Queue()
+        children = [context.Process(target=target, args=(*args, gate, queue)) for target, args in actions]
+        for child in children:
+            child.start()
+            self.addCleanup(lambda process=child: process.is_alive() and process.terminate())
+        gate.set()
+        results = [queue.get(timeout=25) for _ in children]
+        for child in children:
+            child.join(25)
+            self.assertEqual(0, child.exitcode)
+        return results
+
+    def test_budget_increase_os_identical_and_competing_authorizations(self):
+        auth = self.budget_authorization()
+        self.assertEqual(['increased', 'increased'], self.budget_race([
+            (budget_increase_contender, (self.manifest, auth)), (budget_increase_contender, (self.manifest, auth))]))
+        self.assertEqual(1, ledger.inspect_task(self.manifest)['sequence'])
+        actions = [(budget_increase_contender, (self.manifest, self.budget_authorization(name, '1.5', cap)))
+                   for name, cap in [('synthetic-A', '2'), ('synthetic-B', '2.5')]]
+        self.assertCountEqual(['increased', 'TASK_BUDGET_CAP_STALE'], self.budget_race(actions))
+        state = ledger.inspect_task(self.manifest)
+        self.assertEqual(2, state['sequence'])
+        self.assertEqual(2, len(state['budget_increases']))
+        self.assertIn(state['cap_usd'], ('2', '2.5'))
+
+    def test_budget_increase_os_reservation_and_reprice_share_lock(self):
+        for mode in ('reserve', 'reprice'):
+            with self.subTest(mode=mode):
+                self.manifest = self.create()
+                self.prepare()
+                self.reserve([self.op(amount='.8')])
+                auth = self.budget_authorization()
+                if mode == 'reserve':
+                    self.run_bind('r2', 'golem')
+                    strategy = self.attempt('r2', 'a2')
+                    financial = (contender, (self.manifest, 'r2', strategy, self.op('op2', '.5')))
+                    success = 'reserved'
+                else:
+                    financial = (reprice_contender, (self.manifest, 'r1', self.op(amount='1.3', quote_sha256='d' * 64)))
+                    success = 'repriced'
+                results = self.budget_race([(budget_increase_contender, (self.manifest, auth)), financial])
+                self.assertIn('increased', results)
+                self.assertTrue(success in results or 'TASK_BUDGET_EXCEEDED' in results)
+                state = ledger.inspect_task(self.manifest)
+                self.assertEqual('1.5', state['cap_usd'])
+                self.assertEqual('1.3' if success in results else '0.8', state['reserved_total_usd'])
+                self.assertLessEqual(Decimal(state['reserved_total_usd']), Decimal(state['cap_usd']))
+
+    def rewrite_budget_events(self, events):
+        directory = Path(self.manifest).parent
+        previous = ledger.inspect_task(self.manifest)['authorization_sha256']
+        for path in (directory / 'events').glob('*.json'):
+            path.unlink()
+        for sequence, event in enumerate(events, 1):
+            content = dict(sequence=sequence, previous_sha256=previous, kind=event['kind'], payload=event['payload'])
+            previous = hashlib.sha256(self.history_encoded(content)).hexdigest()
+            (directory / 'events' / f'{sequence:08d}.json').write_bytes(self.history_encoded(dict(content, sha256=previous)))
+        (directory / 'head.json').write_bytes(self.history_encoded(dict(sequence=len(events), event_sha256=previous,
+                                                       authorization_sha256=json.loads(Path(self.manifest).read_text())['authorization_sha256'])))
+
+    def test_budget_increase_corruption_and_semantic_replay_fail_closed(self):
+        for mode in ('tamper', 'remove', 'truncate', 'reorder', 'stale', 'decrease', 'extra-field', 'seal'):
+            with self.subTest(mode=mode):
+                self.manifest = self.create()
+                first = self.budget_authorization('z-first')
+                ledger.increase_budget(self.manifest, first)
+                ledger.increase_budget(self.manifest, self.budget_authorization('a-second', '1.5', '2'))
+                paths = sorted((Path(self.manifest).parent / 'events').glob('*.json'))
+                events = [json.loads(path.read_text()) for path in paths]
+                if mode == 'tamper':
+                    events[0]['payload']['authorization']['cap_usd'] = '1.6'
+                    paths[0].write_bytes(self.history_encoded(events[0]))
+                elif mode == 'remove':
+                    paths[0].unlink()
+                elif mode == 'truncate':
+                    paths[1].write_text('{')
+                else:
+                    if mode == 'reorder':
+                        events.reverse()
+                    elif mode == 'stale':
+                        events[1]['payload']['authorization']['expected_cap_usd'] = '1'
+                    elif mode == 'decrease':
+                        events[1]['payload']['authorization']['cap_usd'] = '1.4'
+                    elif mode == 'extra-field':
+                        events[1]['payload']['authorization']['approved'] = True
+                    else:
+                        events[1]['payload']['authorization']['authorization_sha256'] = H
+                    self.rewrite_budget_events(events)
+                before = self.history_files()
+                self.blocked('TASK_JOURNAL_CORRUPT', ledger.inspect_task, self.manifest)
+                self.assertEqual(before, self.history_files())
+
+    def test_budget_increase_later_cap_cannot_legalize_earlier_overdraw(self):
+        self.prepare()
+        ledger.increase_budget(self.manifest, self.budget_authorization())
+        self.reserve([self.op(amount='1.3')])
+        events = [json.loads(path.read_text()) for path in sorted((Path(self.manifest).parent / 'events').glob('*.json'))]
+        events[-2], events[-1] = events[-1], events[-2]
+        self.rewrite_budget_events(events)
+        self.blocked('TASK_JOURNAL_CORRUPT', ledger.inspect_task, self.manifest)
 
     def test_inspection_reports_replayed_attempt_count(self):
         self.prepare()
@@ -538,6 +879,203 @@ class LedgerTests(unittest.TestCase):
         self.run_bind('r3')
         self.blocked('TASK_STRATEGY_EXHAUSTED', self.attempt, 'r3', 'a3', correction=correction)
         self.blocked('TASK_REVIEW_CONFLICT', ledger.record_review, self.manifest, 'r1', 'a1', 'pass', [], 'changed mind')
+
+    def test_repeated_raw_defect_stops_same_strategy_across_runs_even_with_quota(self):
+        self.run_bind('r1')
+        self.attempt('r1','a1',limit=3)
+        defect='raw_motion:stable_scale'
+        ledger.record_review(self.manifest,'r1','a1','reject',[defect],'raw observation 1')
+        self.run_bind('r2')
+        correction=dict(defect=defect,plan='Keep forearm width fixed through impact',evidence='raw observation 1')
+        self.attempt('r2','a2',limit=3,correction=correction)
+        ledger.record_review(self.manifest,'r2','a2','reject',[defect],'raw observation 2')
+        self.run_bind('r3')
+        self.blocked('RAW_STRATEGY_EXHAUSTED',self.attempt,'r3','a3',limit=3,
+                     correction=dict(defect=defect,plan='Change impact timing',evidence='raw observation 2'))
+
+    def test_profile_claim_survives_another_run_and_requires_the_real_rejection(self):
+        for name in ('r1','r2'):
+            self.run_bind(name)
+        args=(self.descriptor('video'),2)
+        policy=dict(raw_review_policy='lateral_action_v1')
+        first = ledger.begin_attempt(self.manifest,'r1','a1',*args,**policy)
+        self.assertEqual(first, ledger.begin_attempt(self.manifest,'r1','a1',*args))
+        self.blocked('RAW_STRATEGY_REQUIRES_REVIEW',ledger.begin_attempt,self.manifest,'r2','a2',*args)
+        defect='raw_motion:stable_scale'
+        ledger.record_review(self.manifest,'r1','a1','reject',[defect],'scope-bound receipt')
+        correction=dict(defect=defect,plan='Preserve the grip and blade scale',evidence='another source')
+        self.blocked('TASK_CORRECTION_REQUIRED',ledger.begin_attempt,self.manifest,'r2','a2',*args,correction,**policy)
+        correction['evidence']='scope-bound receipt'
+        self.blocked('RAW_REVIEW_POLICY_REQUIRED',ledger.begin_attempt,self.manifest,'r2','a2',*args,correction)
+        ledger.begin_attempt(self.manifest,'r2','a2',*args,correction,**policy)
+
+    def test_sheet_review_policy_seals_attempt_without_changing_its_strategy_or_quota(self):
+        self.run_bind()
+        legacy = self.attempt()
+        self.run_bind('next')
+        args = (self.manifest, 'next', 'next:attempt-01', self.descriptor())
+        try:
+            sheet = ledger.begin_attempt(*args, raw_review_policy='opaque_sheet_v1')
+        except ledger.WorkflowError as error:
+            self.fail('A new sheet attempt must accept its opaque review policy: ' + error.code)
+        self.assertEqual(sheet, legacy)
+        self.assertEqual(sheet, ledger.begin_attempt(*args, raw_review_policy='opaque_sheet_v1'))
+        self.blocked('TASK_STRATEGY_COLLISION', ledger.begin_attempt, *args)
+        self.blocked('TASK_STRATEGY_COLLISION', ledger.begin_attempt, self.manifest, 'r1', 'a1',
+                     self.descriptor(), raw_review_policy='opaque_sheet_v1')
+        state = ledger.inspect_task(self.manifest)
+        self.assertEqual(len(state['strategies'][sheet]['attempt_keys']), 2)
+        self.assertEqual(legacy, self.attempt())
+        for route, policy in (('video', 'opaque_sheet_v1'), ('sheet', 'lateral_action_v1'),
+                              ('native_motion_construction', 'opaque_sheet_v1'), ('sheet', 'unknown')):
+            with self.subTest(route=route, policy=policy):
+                self.blocked('TASK_POLICY_UNSUPPORTED', ledger.begin_attempt, self.manifest, 'next', 'other',
+                             self.descriptor(route), raw_review_policy=policy)
+
+    def test_repeated_structural_sheet_defect_closes_strategy_and_retains_first_correction(self):
+        for name in ('r1', 'r2', 'r3'):
+            self.run_bind(name)
+        policy = dict(raw_review_policy='opaque_sheet_v1')
+        begin_args = (self.descriptor(), 3)
+        first = ledger.begin_attempt(self.manifest, 'r1', 'a1', *begin_args, **policy)
+        defect = 'raw_sheet:facing_framing'
+        first_evidence = 'sheet-review-1#sha256=' + H
+        second_evidence = 'sheet-review-2#sha256=' + Q
+        ledger.record_review(self.manifest, 'r1', 'a1', 'reject', [defect], first_evidence)
+        next_args = (self.manifest, 'r2', 'a2', *begin_args)
+        correction = dict(defect=defect, plan='Keep the animal facing left through the turn.',
+                          evidence=first_evidence)
+        for changes in (dict(evidence='a different sheet'), dict(defect='raw_sheet:stable_scale')):
+            self.blocked('TASK_CORRECTION_REQUIRED', ledger.begin_attempt, *next_args, correction | changes, **policy)
+        self.blocked('RAW_REVIEW_POLICY_REQUIRED', ledger.begin_attempt, *next_args, correction)
+        self.assertEqual(first, ledger.begin_attempt(*next_args, correction, **policy))
+        ledger.record_review(self.manifest, 'r2', 'a2', 'reject', [defect], second_evidence)
+        self.blocked('RAW_STRATEGY_EXHAUSTED', ledger.begin_attempt, self.manifest, 'r3', 'a3', *begin_args,
+                     dict(defect=defect, plan='Keep the snout at the left of the neck.', evidence=second_evidence),
+                     **policy)
+        state = ledger.inspect_task(self.manifest)
+        self.assertEqual(len(state['attempts']), 2)
+        self.assertEqual(next(a for a in state['attempts'].values() if a['attempt_id'] == 'a2')['correction'], correction)
+
+    def test_sheet_technical_retry_keeps_its_policy_without_an_artistic_receipt(self):
+        self.run_bind()
+        policy = dict(raw_review_policy='opaque_sheet_v1')
+        first = ledger.begin_attempt(self.manifest, 'r1', 'a1', self.descriptor(), **policy)
+        self.reserve([self.op(), self.deferred_op()], strategy=first)
+        ledger.mark_submission(self.manifest, 'op1')
+        ledger.record_outcome(self.manifest, 'op1',
+                              dict(status='completed', provider_request_id='primary-id', evidence='decoded alpha sheet'))
+        ledger.release_unsubmitted(self.manifest, 'cleanup', 'assembly found a technical cell layout failure')
+        second_args = (self.manifest, 'r1', 'a2', self.descriptor())
+        self.blocked('RAW_REVIEW_POLICY_REQUIRED', ledger.begin_attempt, *second_args)
+        self.assertEqual(first, ledger.begin_attempt(*second_args, **policy))
+        self.assertEqual(len(ledger.inspect_task(self.manifest)['attempts']), 2)
+
+    def test_sheet_pending_review_or_cleanup_cannot_buy_another_primary_with_new_run_and_prompt(self):
+        self.run_bind()
+        self.run_bind('r2')
+        policy = dict(raw_review_policy='opaque_sheet_v1')
+        strategy = ledger.begin_attempt(self.manifest, 'r1', 'a1', self.descriptor(), **policy)
+        self.reserve([self.op(), self.deferred_op()], strategy=strategy)
+        other = (self.manifest, 'r2', 'r2:attempt-01', self.descriptor('auto', prompt='A different prompt'))
+        ledger.mark_submission(self.manifest, 'op1')
+        self.blocked('TASK_SUBMISSION_UNRESOLVED', ledger.begin_attempt, *other, **policy)
+        ledger.record_outcome(self.manifest, 'op1',
+                              dict(status='pending', provider_request_id='sheet-id', evidence='primary in progress'))
+        self.blocked('RAW_STRATEGY_REQUIRES_REVIEW', ledger.begin_attempt, *other, **policy)
+        ledger.record_outcome(self.manifest, 'op1',
+                              dict(status='completed', provider_request_id='sheet-id', evidence='opaque primary'))
+        before = ledger.inspect_task(self.manifest)
+        self.blocked('RAW_STRATEGY_REQUIRES_REVIEW', ledger.begin_attempt, *other, **policy)
+        self.assertEqual(ledger.inspect_task(self.manifest)['sequence'], before['sequence'])
+        self.assertEqual(ledger.begin_attempt(self.manifest, 'r1', 'a1', self.descriptor(), **policy), strategy)
+        ledger.bind_operation_config(self.manifest, 'cleanup', self.binding(ledger._digest(self.deferred())))
+        ledger.mark_submission(self.manifest, 'cleanup')
+        ledger.record_outcome(self.manifest, 'cleanup',
+                              dict(status='pending', provider_request_id='cleanup-id', evidence='cleanup in progress'))
+        self.blocked('RAW_STRATEGY_REQUIRES_REVIEW', ledger.begin_attempt, *other, **policy)
+        ledger.record_outcome(self.manifest, 'cleanup',
+                              dict(status='completed', provider_request_id='cleanup-id', evidence='cleanup completed'))
+        self.assertEqual(ledger.begin_attempt(*other, **policy), strategy)
+
+    def test_corrected_sheet_with_a_subsequent_technical_failure_does_not_reuse_an_old_raw_rejection(self):
+        self.run_bind()
+        policy = dict(raw_review_policy='opaque_sheet_v1')
+        args = (self.descriptor(), 3)
+        strategy = ledger.begin_attempt(self.manifest, 'r1', 'a1', *args, **policy)
+        defect = 'raw_sheet:stable_scale'
+        evidence = 'first-sheet-review#sha256=' + H
+        ledger.record_review(self.manifest, 'r1', 'a1', 'reject', [defect], evidence)
+        correction = dict(defect=defect, plan='Keep the head at the original width in each pose.', evidence=evidence)
+        ledger.begin_attempt(self.manifest, 'r1', 'a2', *args, correction, **policy)
+        ledger.reserve_plan(self.manifest, 'r1', 'a2', strategy, [self.op(), self.deferred_op()])
+        ledger.mark_submission(self.manifest, 'op1')
+        ledger.record_outcome(self.manifest, 'op1',
+                              dict(status='completed', provider_request_id='revised-primary', evidence='new opaque sheet'))
+        ledger.bind_operation_config(self.manifest, 'cleanup', self.binding(ledger._digest(self.deferred())))
+        ledger.mark_submission(self.manifest, 'cleanup')
+        ledger.record_outcome(self.manifest, 'cleanup',
+                              dict(status='completed', provider_request_id='cleanup-id', evidence='cleaned new sheet'))
+        third_args = (self.manifest, 'r1', 'a3', *args)
+        for stale in (None, correction, correction | dict(plan='Hold the head width during landing.')):
+            self.blocked('RAW_STRATEGY_REQUIRES_REVIEW', ledger.begin_attempt, *third_args, stale, **policy)
+        technical = 'technical_sheet:CELL_EMPTY'
+        diagnosis = 'technical-diagnosis-001.json#sha256=' + C
+        ledger.record_review(self.manifest, 'r1', 'a2', 'reject', [technical], diagnosis)
+        corrected_cell = dict(defect=technical, plan='Populate cell seven with the missing recovery pose.', evidence=diagnosis)
+        for invalid in (correction, corrected_cell | dict(evidence=evidence)):
+            self.blocked('TASK_CORRECTION_REQUIRED', ledger.begin_attempt, *third_args, invalid, **policy)
+        third = ledger.begin_attempt(*third_args, corrected_cell, **policy)
+        self.assertEqual(third, strategy)
+        self.assertEqual(ledger.inspect_task(self.manifest)['strategies'][strategy]['attempts_used'], 3)
+
+    def reserve_competing_sheets(self):
+        policy = dict(raw_review_policy='opaque_sheet_v1')
+        for run, aid, primary, cleanup in (('r1', 'a1', 'op1', 'cleanup'), ('r2', 'a2', 'op2', 'cleanup2')):
+            self.run_bind(run)
+            strategy = ledger.begin_attempt(self.manifest, run, aid, self.descriptor(), **policy)
+            deferred = self.deferred_op(self.deferred(primary_operation_id=primary)) | dict(operation_id=cleanup)
+            ledger.reserve_plan(self.manifest, run, aid, strategy, [self.op(primary), deferred])
+
+    def test_two_prepared_sheet_attempts_cannot_both_submit_while_one_is_pending(self):
+        self.reserve_competing_sheets()
+        ledger.mark_submission(self.manifest, 'op1')
+        ledger.record_outcome(self.manifest, 'op1',
+                              dict(status='pending', provider_request_id='first-id', evidence='provider accepted first sheet'))
+        self.blocked('RAW_STRATEGY_REQUIRES_REVIEW', ledger.mark_submission, self.manifest, 'op2')
+        self.assertFalse(ledger.mark_submission(self.manifest, 'op1')['submit_allowed'])
+        ledger.record_outcome(self.manifest, 'op1',
+                              dict(status='completed', provider_request_id='first-id', evidence='first PNG downloaded'))
+        self.blocked('RAW_STRATEGY_REQUIRES_REVIEW', ledger.mark_submission, self.manifest, 'op2')
+        self.assertFalse(ledger.inspect_task(self.manifest)['operations']['op2']['submission_started'])
+        ledger.release_unsubmitted(self.manifest, 'cleanup', 'the first sheet was already transparent')
+        self.assertTrue(ledger.mark_submission(self.manifest, 'op2')['submit_allowed'])
+
+    def test_prepared_second_sheet_cannot_skip_a_late_raw_rejection(self):
+        self.reserve_competing_sheets()
+        ledger.mark_submission(self.manifest, 'op1')
+        ledger.record_outcome(self.manifest, 'op1', dict(status='completed', provider_request_id='first-id', evidence='raw'))
+        ledger.record_review(self.manifest, 'r1', 'a1', 'reject', ['raw_sheet:stable_scale'], 'sheet review')
+        ledger.release_unsubmitted(self.manifest, 'cleanup', 'sheet review')
+        self.blocked('TASK_CORRECTION_REQUIRED', ledger.mark_submission, self.manifest, 'op2')
+        self.assertFalse(ledger.inspect_task(self.manifest)['operations']['op2']['submission_started'])
+
+    def test_provider_failed_corrected_sheet_can_retry_without_an_artistic_receipt(self):
+        self.run_bind()
+        policy = dict(raw_review_policy='opaque_sheet_v1')
+        args = (self.descriptor(), 3)
+        strategy = ledger.begin_attempt(self.manifest, 'r1', 'a1', *args, **policy)
+        defect = 'raw_sheet:alternating_support'
+        ledger.record_review(self.manifest, 'r1', 'a1', 'reject', [defect], 'first sheet observations')
+        correction = dict(defect=defect, plan='Switch support in the second half.', evidence='first sheet observations')
+        ledger.begin_attempt(self.manifest, 'r1', 'a2', *args, correction, **policy)
+        ledger.reserve_plan(self.manifest, 'r1', 'a2', strategy, [self.op(), self.deferred_op()])
+        ledger.mark_submission(self.manifest, 'op1')
+        ledger.record_outcome(self.manifest, 'op1',
+                              dict(status='failed', provider_request_id='failed-id', evidence='terminal provider receipt'))
+        third_args = (self.manifest, 'r1', 'a3', *args)
+        self.blocked('TASK_CORRECTION_REQUIRED', ledger.begin_attempt, *third_args, correction, **policy)
+        self.assertEqual(ledger.begin_attempt(*third_args, **policy), strategy)
 
     def test_rejected_attempt_cannot_start_unsubmitted_remainder(self):
         self.prepare()

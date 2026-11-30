@@ -16,6 +16,7 @@ MAX_INPUT_BYTES = 50 * 1024 * 1024
 MAX_PIXELS = 64_000_000
 MEANINGFUL_ALPHA = 16
 PADDING = 2
+VIDEO_SCALE_POLICY = "source_video_projection_v1"
 
 
 class SheetImageError(ValueError):
@@ -102,14 +103,13 @@ def _load_source(source: Path) -> tuple[Image.Image, bytes]:
     try:
         source_bytes = source.read_bytes()
         with Image.open(io.BytesIO(source_bytes)) as opened:
-            original_mode = opened.mode
             has_alpha = "A" in opened.getbands() or "transparency" in opened.info
             if opened.format != "PNG":
                 _fail("INPUT_INVALID", "source must be a PNG image")
             width, height = opened.size
             if width < 1 or height < 1 or width * height > MAX_PIXELS:
                 _fail("INPUT_INVALID", "source dimensions exceed the pixel limit")
-            if not has_alpha or original_mode == "RGB":
+            if not has_alpha:
                 _fail("ALPHA_REQUIRED", "source must contain real transparency")
             image = opened.convert("RGBA")
             image.load()
@@ -197,6 +197,42 @@ def _scaled_length(length: int, scale: float) -> int:
 
 def _scaled_coordinate(value: int, scale: float) -> int:
     return int(math.floor(value * scale + 0.5))
+
+
+def _video_camera_projection(grid_path, image, cells, columns, rows, canvas):
+    """Find one source-sized window in the verified square video cells."""
+    details = {"policy": VIDEO_SCALE_POLICY, "applied": False}
+    try:
+        with Image.open(grid_path) as grid:
+            if grid.format != "PNG":
+                return {**details, "reason": "grid_unavailable"}
+            grid_size = grid.size
+            grid.verify()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        return {**details, "reason": "grid_unavailable"}
+    details["grid_dimensions"] = list(grid_size)
+    if grid_size != image.size:
+        return {**details, "reason": "different_dimensions"}
+    side = image.width // columns
+    if side * columns != image.width or side * rows != image.height:
+        return {**details, "reason": "non_square_cells"}
+
+    # The original's long side fills the square during video preparation.
+    # Prefer the centered inverse letterbox. If necessary translate the entire
+    # window once to contain all alpha, including the original vertical bounce.
+    bounds = [image.crop(cell.bounds).getchannel("A").getbbox() for cell in cells]
+    long_side = max(canvas)
+    window = []
+    for axis in (0, 1):
+        first = min(box[axis] for box in bounds)
+        last = max(box[axis + 2] for box in bounds)
+        if (last - first) * long_side > canvas[axis] * side:
+            _fail("CELL_CLIPPED", "the visible motion cannot fit the source canvas at the video camera scale")
+        span = canvas[axis] * side / long_side
+        start = min(first, max(last - span, (side - span) / 2))
+        window.append((start, min(side, start + span)))
+    return {**details, "applied": True, "cell_side": side, "source_long_side": long_side,
+            "scale": long_side / side, "source_window": [window[0][0], window[1][0], window[0][1], window[1][1]]}
 
 
 def _paste_clipped(canvas: Image.Image, source: Image.Image, left: int, top: int) -> None:
@@ -627,6 +663,7 @@ def assemble_sheet(
     loop: bool = True,
     pixel_art: bool = True,
     grounded: bool = True,
+    source_video_grid: str | Path | None = None,
 ) -> dict:
     source, destination, canvas_width, canvas_height = _validate_arguments(
         raw_path,
@@ -642,13 +679,19 @@ def assemble_sheet(
     )
     source_image, source_bytes = _load_source(source)
     cells, cell_bounds = _partition_cells(source_image, frame_count, columns, rows)
-    frames, scale = _normalize_cells(
-        cells,
-        canvas_width,
-        canvas_height,
-        pixel_art=pixel_art,
-        grounded=grounded,
-    )
+    video_scale = None
+    if source_video_grid is not None:
+        if grounded or not isinstance(source_video_grid, (str, Path)):
+            _fail("INPUT_INVALID", "source video projection needs a grid path and ungrounded frames")
+        video_scale = _video_camera_projection(source_video_grid, source_image, cells, columns, rows, canvas)
+    projected = video_scale is not None and video_scale["applied"]
+    if projected:
+        scale = video_scale["scale"]
+        window = tuple(video_scale["source_window"])
+        resampling = Image.Resampling.NEAREST if pixel_art else Image.Resampling.LANCZOS
+        frames = [source_image.crop(cell.bounds).resize(canvas, resample=resampling, box=window) for cell in cells]
+    else:
+        frames, scale = _normalize_cells(cells, canvas_width, canvas_height, pixel_art=pixel_art, grounded=grounded)
     _reject_duplicates(frames)
 
     sheet = Image.new("RGBA", (canvas_width * frame_count, canvas_height), (0, 0, 0, 0))
@@ -720,14 +763,16 @@ def assemble_sheet(
                 "dimensions": [canvas_width, canvas_height],
                 "source_cell_bounds": list(cell.bounds),
                 "meaningful_bbox": list(cell.meaningful_bbox),
-                "crop_bbox": list(cell.crop_bbox),
-                "ignored_low_alpha_outliers": cell.ignored_low_alpha_pixels,
+                "crop_bbox": list(window) if projected else list(cell.crop_bbox),
+                "ignored_low_alpha_outliers": 0 if projected else cell.ignored_low_alpha_pixels,
             }
             for cell in cells
         ],
         "lower_half_mask_iou": _lower_half_iou(frames),
         "sha256": hashes,
     }
+    if video_scale is not None:
+        qa["normalization"]["video_scale"] = video_scale
     encoded_qa = (json.dumps(qa, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
     payloads = {
         **{path: payload for path, payload in zip(frame_paths, encoded_frames)},

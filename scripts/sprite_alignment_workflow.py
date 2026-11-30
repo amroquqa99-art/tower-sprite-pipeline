@@ -26,6 +26,14 @@ def _image(payload):
         return im.convert('RGBA')
 
 
+def _annotated_codec(annotations):
+    # The default translates the parent's GIF exactly. Version 2 rebuilds its palette from the PNGs.
+    try:
+        return {'parent': 3, 'max_coverage': 2}[annotations.get('gif_palette', 'parent')]
+    except (KeyError, TypeError):
+        raise WorkflowError('ALIGNMENT_ANNOTATIONS_INVALID') from None
+
+
 def _point(point, size):
     return (isinstance(point,list) and len(point)==2
             and all(type(v) in (int,float) and math.isfinite(v) for v in point)
@@ -255,7 +263,13 @@ def align_manifest(manifest_path, anchors_file, *, output_root=None, alignment_m
         points=_annotations(annotations,parent,frames,_image(source_bytes))
         aligned,report=align_body_x(frames,points)
         request={**native_source.request(parent),'alignment_policy':POLICY,'grounded':False,
-                 'canvas':[aligned[0].width,aligned[0].height],'alignment_codec_version':3}
+                 'canvas':[aligned[0].width,aligned[0].height],'alignment_codec_version':_annotated_codec(annotations)}
+        if managed:
+            requirements=task['targets'][request['task_ref']['target_id']]['requirements']
+            if 'canvas' in requirements and requirements['canvas']!=request['canvas']:
+                # A fixed target cannot accept the minimum unclipped canvas. No child attempt is needed.
+                return workflow._result(reason='ALIGNMENT_TARGET_CANVAS_CONFLICT',task_snapshot=task,
+                    target_canvas=requirements['canvas'],minimum_canvas=request['canvas'])
         output=Path(output_root).expanduser().resolve() if output_root else parent_path.parent.parent/'aligned-runs'
         _safe_output(output,parent_path.parent)
         run_id=uuid.uuid4().hex;root=output/run_id;_safe_output(root,parent_path.parent)
@@ -391,6 +405,8 @@ def _verify_alignment(manifest, *, allow_setup_missing=False):
             frames.append(_image((root/'derivation'/f'input-{i:02d}.png').read_bytes()))
         annotations=read_json(root/'derivation/annotations.json')
         points=_annotations(annotations,parent,frames,_image((root/'source.png').read_bytes()))
+        if 'gif_palette' in annotations and m['request'].get('alignment_codec_version') != _annotated_codec(annotations):
+            raise WorkflowError('ALIGNMENT_PROOF_INVALID')
         output,report=align_body_x(frames,points)
         expected_request={**native_source.request(parent),'alignment_policy':POLICY,'grounded':False,
             'canvas':[output[0].width,output[0].height],'derivation_sha256':scope_sha(d)}

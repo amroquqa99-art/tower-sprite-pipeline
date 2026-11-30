@@ -53,6 +53,14 @@ def _digest(value):
     return hashlib.sha256(encoded(value)).hexdigest()
 
 
+def _format_money(number):
+    """Format a validated/derived Decimal exactly, without input-size limits."""
+    result = format(number, 'f')
+    if '.' in result:
+        result = result.rstrip('0').rstrip('.')
+    return '0' if number == 0 else result
+
+
 def _money(value, positive=False):
     if isinstance(value, bool) or not isinstance(value, (str, int, Decimal)) or len(str(value)) > 256:
         _fail()
@@ -62,12 +70,10 @@ def _money(value, positive=False):
         _fail()
     if not number.is_finite() or number < 0 or (positive and number == 0) or abs(number.as_tuple().exponent) > 100:
         _fail()
-    result = format(number, 'f')
-    if '.' in result:
-        result = result.rstrip('0').rstrip('.')
+    result = _format_money(number)
     if len(result) > 256:
         _fail()
-    return '0' if number == 0 else result
+    return result
 
 
 def _sum(values):
@@ -188,6 +194,76 @@ _ENDPOINT_ROLES = ('pose_edit', 'video_ab', 'video_ba', 'cleanup')
 _ENDPOINT_STAGES = ('input_ready', 'pair_ready', 'ab_ready', 'cycle_ready')
 _SEEDREAM_FAMILY = 'seedream45_wan_flf2v_cycle_v1'
 _SEEDREAM_VARIANT = 'seedream45_a_identity_v1'
+_VIEW_SCHEMA = 'sprite_directional_h3_v1'
+_VIEW_POLICY = 'directional_action_v1'
+
+
+def _view_strategy(action, start, end, original):
+    side, depth = ('left', 'right'), ('front', 'back')
+    if action == 'walk_turn':
+        if not ((start in side and end in depth) or (start in depth and end in side)):
+            _fail('TASK_POLICY_UNSUPPORTED')
+    elif (action not in ('walk', 'attack') or end is not None or
+          start not in depth + ('front_left', 'front_right', 'back_left', 'back_right')):
+        _fail('TASK_POLICY_UNSUPPORTED')
+    return dict(schema=_VIEW_SCHEMA, route='video', model='minimax/h3-max/image-to-video',
+                conditioning='reviewed_view_pair' if end else 'reviewed_view',
+                inputs=[dict(role='source', sha256=_sha(original))], start_orientation=start, end_orientation=end)
+
+
+def view_generation_descriptor(request, original_sha256):
+    """Describe both the H3 mechanism and the raw PNG identities used by this attempt."""
+    if not isinstance(request, dict) or request.get('route') != 'video':
+        _fail('TASK_POLICY_UNSUPPORTED')
+    guides = request.get('view_guides')
+    if not isinstance(guides, dict) or guides.get('original_sha256') != original_sha256:
+        _fail('TASK_SOURCE_MISMATCH')
+    turn = request.get('action') == 'walk_turn'
+    start = request.get('start_orientation') if turn else request.get('orientation')
+    end = request.get('orientation') if turn else None
+    strategy = _view_strategy(request.get('action'), start, end, original_sha256)
+    if turn != ('end' in guides) or (not turn and request.get('start_orientation', start) != start):
+        _fail('TASK_SOURCE_MISMATCH')
+    guide_inputs, matches = {}, {}
+    for role, orientation in [('start', start)] + ([('end', end)] if turn else []):
+        guide = guides.get(role)
+        if not isinstance(guide, dict) or guide.get('orientation') != orientation:
+            _fail('TASK_SOURCE_MISMATCH')
+        guide_inputs[role] = guide.get('sha256')
+        if 'equals_original_pixels' in guide:
+            matches[role] = guide['equals_original_pixels']
+    if matches:
+        guide_inputs['equals_original_pixels'] = matches
+    return dict(**strategy, guide_inputs=_guide_inputs(guide_inputs, turn, original_sha256))
+
+
+def _guide_inputs(value, turn, original):
+    roles = ('start','end') if turn else ('start',)
+    _keys(value, roles, ('equals_original_pixels',))
+    hashes = {role: _sha(value[role]) for role in roles}
+    if turn and hashes['start'] == hashes['end']:
+        _fail('TASK_SOURCE_MISMATCH')
+    if 'equals_original_pixels' in value:
+        matches = value['equals_original_pixels']
+        _keys(matches, (), roles)
+        if not matches or any(type(same) is not bool or (not same and hashes[role] == original) for role, same in matches.items()):
+            _fail('TASK_SOURCE_MISMATCH')
+        hashes['equals_original_pixels'] = dict(matches)
+    return hashes
+
+
+def generation_mechanism(descriptor):
+    """Guide PNGs bind the attempt, while replacements share its existing mechanism quota."""
+    if descriptor.get('schema') == _VIEW_SCHEMA:
+        return {k: v for k, v in descriptor.items() if k != 'guide_inputs'}
+    return descriptor
+
+
+def _attempt_descriptor(strategy, attempt):
+    descriptor = strategy['effective_descriptor']
+    if 'guide_inputs' in attempt:
+        return dict(**descriptor, guide_inputs=attempt['guide_inputs'])
+    return descriptor
 
 
 def _seedream_descriptor(descriptor):
@@ -197,6 +273,18 @@ def _seedream_descriptor(descriptor):
 def _descriptor(value, target):
     if not isinstance(value, dict) or 'schema' not in value:
         return _descriptor_v1(value, target)
+    if value.get('schema') == _VIEW_SCHEMA:
+        turn = target['action'] == 'walk_turn'
+        orientation = target['orientation']
+        start = target['requirements'].get('start_orientation') if turn else orientation
+        if start != value.get('start_orientation') or (turn and orientation != value.get('end_orientation')):
+            _fail('TASK_SCOPE_MISMATCH')
+        expected = _view_strategy(target['action'], start, orientation if turn else None, target['source_sha256'])
+        if 'guide_inputs' in value:
+            expected['guide_inputs'] = _guide_inputs(value['guide_inputs'], turn, target['source_sha256'])
+        if value != expected:
+            _fail('TASK_POLICY_UNSUPPORTED')
+        return expected
     _keys(value, ('schema', 'route', 'family', 'model', 'conditioning', 'inputs'))
     if value.get('schema') == 'sprite_regional_strategy_v1':
         expected = dict(schema='sprite_regional_strategy_v1', route='regional_video_inpaint_v1',
@@ -483,7 +571,7 @@ def _endpoint_apply(state, kind, payload, attempt):
             attempt.update(endpoint_plan=plan, endpoint_plan_sha256=_digest(plan),
                            plan_operation_ids=[v['operation_id'] for v in values], endpoint_status='open',
                            endpoint_gates={}, endpoint_gate_history=[])
-            return dict(operation_ids=attempt['plan_operation_ids'], newly_reserved_usd=_money(_sum(v['amount_usd'] for v in values)))
+            return dict(operation_ids=attempt['plan_operation_ids'], newly_reserved_usd=_format_money(_sum(v['amount_usd'] for v in values)))
         if not attempt.get('endpoint_plan'):
             _fail('TASK_PLAN_INVALID')
         changed = {}
@@ -511,7 +599,7 @@ def _endpoint_apply(state, kind, payload, attempt):
             op['quote_sha256'], op['current_quote'] = quote['quote_sha256'], quote
             if quote not in op['quote_history']:
                 op['quote_history'].append(quote)
-        return dict(newly_reserved_usd=_money(delta))
+        return dict(newly_reserved_usd=_format_money(delta))
     if kind == 'record_endpoint_gate':
         _keys(payload, ('run_id', 'attempt_id', 'gate'))
         return _endpoint_gate(state, attempt, payload['gate'])
@@ -826,7 +914,7 @@ def _regional_apply(state, kind, payload, attempt):
                     status='held', submission_started=False, outcomes=[], current_quote=quote, quote_history=[quote])
             attempt.update(regional_plan=plan, plan_operation_ids=[v['operation_id'] for v in values],
                            regional_status='open', regional_gates={}, regional_gate_history=[])
-            return dict(operation_ids=attempt['plan_operation_ids'], newly_reserved_usd=_money(_sum(v['amount_usd'] for v in values)))
+            return dict(operation_ids=attempt['plan_operation_ids'], newly_reserved_usd=_format_money(_sum(v['amount_usd'] for v in values)))
         if attempt.get('regional_plan') != plan:
             _fail('TASK_PLAN_COLLISION')
         changed = {}
@@ -853,7 +941,7 @@ def _regional_apply(state, kind, payload, attempt):
             op['quote_sha256'], op['current_quote'] = quote['quote_sha256'], quote
             if quote not in op['quote_history']:
                 op['quote_history'].append(quote)
-        return dict(newly_reserved_usd=_money(delta))
+        return dict(newly_reserved_usd=_format_money(delta))
     if kind == 'record_regional_gate':
         _keys(payload, ('run_id', 'attempt_id', 'gate'))
         return _regional_gate(state, attempt, payload['gate'])
@@ -947,6 +1035,56 @@ def _feedback(correction):
     return tuple(' '.join(correction[key].casefold().split()) for key in ('defect', 'plan'))
 
 
+def _guard_pending_raw_operations(state, attempts):
+    for attempt in attempts:
+        policy = attempt.get('raw_review_policy')
+        if policy not in ('opaque_sheet_v1', _VIEW_POLICY):
+            continue
+        if policy == _VIEW_POLICY and not attempt.get('plan_operation_ids'):
+            _fail('RAW_STRATEGY_REQUIRES_REVIEW')
+        for name in attempt.get('plan_operation_ids', []):
+            operation = state['operations'][name]
+            if _endpoint_terminal(operation):
+                continue
+            plan = operation.get('deferred_config')
+            if ((operation['kind'] == 'provider_animation' and (operation['submission_started'] or policy == _VIEW_POLICY))
+                    or (policy == _VIEW_POLICY and operation['submission_started'])
+                    or (plan and _endpoint_complete(state['operations'][plan['primary_operation_id']]))):
+                _fail('RAW_STRATEGY_REQUIRES_REVIEW')
+
+
+def _guard_review_correction(state, prior, correction):
+    rejected = [item for item in prior if item.get('review', {}).get('decision') == 'reject']
+    if not rejected:
+        return
+    previous = rejected[-1]
+    review = previous['review']
+    repeated = {defect for item in rejected[:-1] for defect in item['review']['defects']
+                if defect.startswith('raw_motion:') or
+                (item.get('raw_review_policy') == 'opaque_sheet_v1' and defect.startswith('raw_sheet:'))}
+    if repeated.intersection(review['defects']):
+        _fail('RAW_STRATEGY_EXHAUSTED')
+    if previous.get('raw_review_policy') == 'opaque_sheet_v1' and any(
+            defect.startswith(('raw_sheet:', 'technical_sheet:')) for defect in review['defects']):
+        if previous is not prior[-1]:
+            # The prior correction produced a new sheet. Only its own failure justifies a retry.
+            failure = next((outcome for op in _endpoint_operations(state, prior[-1]) for outcome in op['outcomes']
+                            if outcome['status'] in ('failed', 'cancelled', 'rejected')), None)
+            if not failure:
+                _fail('RAW_STRATEGY_REQUIRES_REVIEW')
+            if correction and (correction['defect'] != 'provider:' + failure['status'] or correction['evidence'] != failure['evidence']):
+                _fail('TASK_CORRECTION_REQUIRED')
+            return
+        if correction is None or correction['evidence'] != review['evidence']:
+            _fail('TASK_CORRECTION_REQUIRED')
+    if correction is None or correction['defect'] not in review['defects']:
+        _fail('TASK_CORRECTION_REQUIRED')
+    if correction['plan'].casefold() == correction['defect'].casefold():
+        _fail('TASK_CORRECTION_REQUIRED')
+    if any(item['correction'] is not None and _feedback(item['correction']) == _feedback(correction) for item in prior):
+        _fail('TASK_CORRECTION_REQUIRED')
+
+
 def _lineage_runs(state, run_id):
     result = []
     while run_id:
@@ -1019,8 +1157,24 @@ def _exposure(state):
                 if op['status'] != 'released')
 
 
+def _effective_cap(state):
+    # Replay validates monotonic transitions. JSON map/ID ordering is irrelevant;
+    # Decimal comparisons retain every digit without context normalization.
+    return _money(max([Decimal(state['authorization']['cap_usd']),
+                       *(Decimal(value['cap_usd']) for value in state.get('budget_increases', {}).values())]))
+
+
+def _budget_increase(value):
+    _keys(value, ('schema', 'increase_id', 'task_id', 'authorization_sha256', 'expected_cap_usd', 'cap_usd', 'evidence_ref'))
+    if value['schema'] != 'sprite_budget_increase_v1':
+        _fail()
+    return dict(schema=value['schema'], increase_id=_text(value['increase_id']), task_id=_text(value['task_id']),
+                authorization_sha256=_sha(value['authorization_sha256']), expected_cap_usd=_money(value['expected_cap_usd']),
+                cap_usd=_money(value['cap_usd']), evidence_ref=_text(value['evidence_ref']))
+
+
 def _cap(state, additional):
-    if _sum([str(_exposure(state)), *additional]) > Decimal(state['authorization']['cap_usd']):
+    if _sum([str(_exposure(state)), *additional]) > Decimal(_effective_cap(state)):
         _fail('TASK_BUDGET_EXCEEDED')
 
 
@@ -1347,9 +1501,21 @@ def _history_guard(state, target_id, descriptor=None):
             # Uncatalogued provider generations cannot prove disjointness.
             _fail('TASK_HISTORY_UNRESOLVED')
     if descriptor is not None and descriptor['route'] in ('sheet', 'video', 'native_motion_construction'):
-        if any(record['target_id'] == target_id and record['kind'] in ('provider_generation', 'native_construction', 'external_image')
-               and record['mechanism']['current_descriptor'] == descriptor for record in state['historical_attempts'].values()):
-            _fail('TASK_HISTORY_MECHANISM_CLOSED')
+        for record in state['historical_attempts'].values():
+            if record['target_id'] != target_id or record['kind'] not in ('provider_generation', 'native_construction', 'external_image'):
+                continue
+            previous = record['mechanism']['current_descriptor']
+            if previous == descriptor:
+                _fail('TASK_HISTORY_MECHANISM_CLOSED')
+            if (descriptor.get('schema') == _VIEW_SCHEMA and descriptor['conditioning'] == 'reviewed_view'
+                    and previous == dict(route='video', model=descriptor['model'], conditioning='single_source', inputs=descriptor['inputs'])):
+                guides = descriptor.get('guide_inputs')
+                if guides is None:
+                    # Old directional events remain inspectable. A fresh purchase needs positive input identity.
+                    if not state.get('_replaying_events'):
+                        _fail('TASK_HISTORY_UNRESOLVED')
+                elif guides['start'] == previous['inputs'][0]['sha256'] or guides.get('equals_original_pixels', {}).get('start') is True:
+                    _fail('TASK_HISTORY_MECHANISM_CLOSED')
 
 
 def _import_reservations(state, entries):
@@ -1410,6 +1576,23 @@ def _apply_core(state, kind, payload):
     if 'historical_import' in state and kind != 'import_task_history':
         if state['history_status'] == 'pending' or kind == 'import_reservations':
             _fail('TASK_HISTORY_REQUIRED')
+    if kind == 'increase_budget':
+        _keys(payload, ('authorization',))
+        authorization = _budget_increase(payload['authorization'])
+        if (authorization['task_id'] != state['task_id']
+                or authorization['authorization_sha256'] != state['authorization_sha256']):
+            _fail('TASK_BUDGET_AUTHORIZATION_MISMATCH')
+        old = state.get('budget_increases', {}).get(authorization['increase_id'])
+        if old is not None:
+            if old != authorization:
+                _fail('TASK_BUDGET_INCREASE_CONFLICT')
+            return old
+        if Decimal(authorization['cap_usd']) <= Decimal(authorization['expected_cap_usd']):
+            _fail()
+        if Decimal(authorization['expected_cap_usd']) != Decimal(_effective_cap(state)):
+            _fail('TASK_BUDGET_CAP_STALE')
+        state.setdefault('budget_increases', {})[authorization['increase_id']] = authorization
+        return authorization
     if kind == 'import_task_history':
         requirement = state.get('historical_import')
         if requirement is None:
@@ -1442,7 +1625,7 @@ def _apply_core(state, kind, payload):
         return run
     if kind == 'begin_attempt':
         _keys(payload, ('run_id', 'attempt_id', 'effective_descriptor', 'max_attempts', 'correction'),
-              ('source_attempt', 'strategy_scope', 'endpoint_plan_sha256', 'regional_plan_sha256'))
+              ('source_attempt', 'strategy_scope', 'endpoint_plan_sha256', 'regional_plan_sha256', 'raw_review_policy'))
         run_id, attempt_id = _text(payload['run_id']), _text(payload['attempt_id'])
         run = _run(state, run_id)
         descriptor = _descriptor(payload['effective_descriptor'], state['targets'][run['target_id']])
@@ -1509,10 +1692,11 @@ def _apply_core(state, kind, payload):
                     or source_key not in state['attempts'] or source_key == key
                     or state['runs'][source_attempt['run_id']]['target_id'] != run['target_id']):
                 _fail('TASK_SOURCE_ATTEMPT_MISMATCH')
-        fingerprint = dict(target_id=run['target_id'], effective_descriptor=descriptor)
+        mechanism = generation_mechanism(descriptor)
+        fingerprint = dict(target_id=run['target_id'], effective_descriptor=mechanism)
         if strategy_scope == 'alignment_source_v1':
             fingerprint.update(strategy_scope=strategy_scope, source_group=_alignment_source_group(state, source_attempt))
-        if any(value['target_id'] == run['target_id'] and value['effective_descriptor'] == descriptor
+        if any(value['target_id'] == run['target_id'] and value['effective_descriptor'] == mechanism
                and value.get('strategy_scope', 'target') != strategy_scope for value in state['strategies'].values()):
             _fail('TASK_STRATEGY_COLLISION')
         strategy_sha = _digest(fingerprint)
@@ -1523,13 +1707,23 @@ def _apply_core(state, kind, payload):
             _fail('TASK_STRATEGY_COLLISION')
         attempt = dict(run_id=run_id, attempt_id=attempt_id, strategy_sha256=strategy_sha,
                        correction=correction, source_attempt=source_attempt)
+        if 'guide_inputs' in descriptor:
+            attempt['guide_inputs'] = descriptor['guide_inputs']
+        if (descriptor.get('schema') == _VIEW_SCHEMA) != (payload.get('raw_review_policy') == _VIEW_POLICY):
+            _fail('RAW_REVIEW_POLICY_REQUIRED')
+        if 'raw_review_policy' in payload:
+            if (descriptor['route'], payload['raw_review_policy']) not in (
+                    ('video', 'lateral_action_v1'), ('video', _VIEW_POLICY), ('sheet', 'opaque_sheet_v1')):
+                _fail('TASK_POLICY_UNSUPPORTED')
+            attempt['raw_review_policy'] = payload['raw_review_policy']
         if descriptor['route'] == 'regional_video_inpaint_v1':
             attempt.update(regional_plan_sha256=regional_commitment, scope_sha256=run['scope_sha256'])
         if _seedream_descriptor(descriptor):
             attempt.update(endpoint_plan_sha256=plan_commitment, scope_sha256=run['scope_sha256'])
         old = state['attempts'].get(key)
         if old:
-            if {key: old[key] for key in attempt} != attempt:
+            if ((old.get('raw_review_policy') == 'opaque_sheet_v1' and 'raw_review_policy' not in attempt)
+                    or any(old.get(name) != value for name, value in attempt.items())):
                 _fail('TASK_STRATEGY_COLLISION')
             if _seedream_descriptor(descriptor):
                 _seedream_guard(state, run['target_id'], old)
@@ -1541,6 +1735,27 @@ def _apply_core(state, kind, payload):
             if len(strategy['attempt_keys']) >= limit:
                 _fail('TASK_STRATEGY_EXHAUSTED')
             prior = [state['attempts'][key] for key in strategy['attempt_keys']]
+            _guard_pending_raw_operations(state, prior)
+            previous = prior[-1]
+            previous_policy = previous.get('raw_review_policy')
+            review = previous.get('review', {})
+            if previous_policy in ('lateral_action_v1', _VIEW_POLICY):
+                if review.get('decision') == 'reject':
+                    if (all(d.startswith(('position_x:', 'alpha_edge:')) for d in review['defects'])
+                            or (correction and correction['defect'].startswith(('position_x:', 'alpha_edge:')))):
+                        _fail('LOCAL_DERIVATION_REQUIRED')
+                    if correction is None or correction['evidence'] != review['evidence']:
+                        _fail('TASK_CORRECTION_REQUIRED')
+                else:
+                    primary = state['operations'].get(previous['attempt_id'] + ':primary', {})
+                    failure = next((o for o in primary.get('outcomes', []) if o['status'] in {'failed','cancelled','rejected'}), None)
+                    if failure is None:
+                        _fail('RAW_STRATEGY_REQUIRES_REVIEW')
+                    if (correction is None or correction['evidence'] != failure['evidence']
+                            or correction['defect'] != 'provider:' + failure['status']):
+                        _fail('TASK_CORRECTION_REQUIRED')
+            if previous_policy and attempt.get('raw_review_policy') != previous_policy:
+                _fail('RAW_REVIEW_POLICY_REQUIRED')
             if descriptor['route'] == 'endpoint_cycle_v1':
                 previous = prior[-1]
                 if (previous.get('endpoint_status') not in ('failed', 'rejected') or correction is None
@@ -1552,15 +1767,7 @@ def _apply_core(state, kind, payload):
                 defects = _source_defects(state, _digest(dict(run_id=previous['run_id'], attempt_id=previous['attempt_id'])))
                 if defects and correction['defect'] not in defects:
                     _fail('TASK_CORRECTION_REQUIRED')
-            rejected = [item for item in prior if item.get('review', {}).get('decision') == 'reject']
-            if rejected:
-                latest = rejected[-1]['review']
-                if correction is None or correction['defect'] not in latest['defects']:
-                    _fail('TASK_CORRECTION_REQUIRED')
-                if correction['plan'].casefold() == correction['defect'].casefold():
-                    _fail('TASK_CORRECTION_REQUIRED')
-                if any(item['correction'] is not None and _feedback(item['correction']) == _feedback(correction) for item in prior):
-                    _fail('TASK_CORRECTION_REQUIRED')
+            _guard_review_correction(state, prior, correction)
         else:
             strategy = dict(**fingerprint, max_attempts=limit, attempt_keys=[])
             state['strategies'][strategy_sha] = strategy
@@ -1576,12 +1783,12 @@ def _apply_core(state, kind, payload):
         if not strategy or strategy['target_id'] != run['target_id'] or not any(
                 state['attempts'][key]['run_id'] == run_id for key in strategy['attempt_keys']):
             _fail('TASK_STRATEGY_MISMATCH')
-        _history_guard(state, run['target_id'], strategy['effective_descriptor'])
         matching = [key for key in strategy['attempt_keys'] if state['attempts'][key]['run_id'] == run_id]
         attempt_key = _digest(dict(run_id=run_id, attempt_id=_text(payload['attempt_id'])))
         if attempt_key not in matching:
             _fail('TASK_STRATEGY_MISMATCH')
         attempt = state['attempts'][attempt_key]
+        _history_guard(state, run['target_id'], _attempt_descriptor(strategy, attempt))
         if strategy['effective_descriptor']['route'] not in ('sheet', 'video'):
             _fail('TASK_PLAN_INVALID')
         operations = payload['operations']
@@ -1637,7 +1844,7 @@ def _apply_core(state, kind, payload):
             _fail('TASK_OPERATION_COLLISION')
         state['operations'].update(pending)
         attempt['plan_operation_ids'] = plan
-        return dict(operation_ids=[value['operation_id'] for value in operations], newly_reserved_usd=_money(_sum(value['amount_usd'] for value in pending.values())))
+        return dict(operation_ids=[value['operation_id'] for value in operations], newly_reserved_usd=_format_money(_sum(value['amount_usd'] for value in pending.values())))
     if kind == 'reprice_plan':
         _keys(payload, ('run_id', 'attempt_id', 'operations'))
         run_id, attempt_id = _text(payload['run_id']), _text(payload['attempt_id'])
@@ -1686,7 +1893,7 @@ def _apply_core(state, kind, payload):
             operation['quote_sha256'], operation['current_quote'] = quote['quote_sha256'], quote
             if quote not in operation['quote_history']:
                 operation['quote_history'].append(quote)
-        return dict(newly_reserved_usd=_money(delta))
+        return dict(newly_reserved_usd=_format_money(delta))
     if kind == 'bind_operation_config':
         _keys(payload, ('operation_id', 'binding'))
         operation = _operation(state, _text(payload['operation_id']))
@@ -1720,7 +1927,7 @@ def _apply_core(state, kind, payload):
             return dict(submit_allowed=False, provider_request_id=operation['provider_request_id'])
         if operation['status'] != 'held' or operation['submission_started']:
             _fail('TASK_SUBMISSION_UNRESOLVED')
-        descriptor = (state['strategies'][operation['strategy_sha256']]['effective_descriptor']
+        descriptor = (_attempt_descriptor(state['strategies'][operation['strategy_sha256']], state['attempts'][operation['attempt_key']])
                       if operation['kind'] == 'provider_animation' else None)
         _history_guard(state, operation['target_id'], descriptor)
         if operation['kind'] == 'provider_animation':
@@ -1733,6 +1940,13 @@ def _apply_core(state, kind, payload):
                     _fail('TASK_PLAN_INVALID')
         _attempt_open(state, operation['attempt_key'])
         _guard_submission(state, operation['target_id'])
+        if operation['kind'] == 'provider_animation' and attempt.get('raw_review_policy') in ('opaque_sheet_v1', _VIEW_POLICY):
+            strategy = state['strategies'][operation['strategy_sha256']]
+            others = [state['attempts'][key] for key in strategy['attempt_keys'] if key != operation['attempt_key']]
+            _guard_pending_raw_operations(state, others)
+            started = [other for other in others if other.get('review')
+                       or any(op['submission_started'] for op in _endpoint_operations(state, other))]
+            _guard_review_correction(state, started, attempt['correction'])
         operation['status'] = 'submission_pending'
         operation['submission_started'] = True
         return dict(submit_allowed=True, provider_request_id=None)
@@ -1863,6 +2077,7 @@ def _replay(path):
         if len(files) > 100000 or any(not _EVENT.fullmatch(item.name) for item in files):
             _fail()
         previous, checked_head = seal, head['sequence'] == 0 and head['event_sha256'] == seal
+        state['_replaying_events'] = True
         for sequence, event_path in enumerate(files, 1):
             if event_path.name != f'{sequence:08d}.json':
                 _fail()
@@ -1877,6 +2092,7 @@ def _replay(path):
                 checked_head = head['event_sha256'] == previous
         if not checked_head or head['sequence'] > len(files):
             _fail()
+        del state['_replaying_events']
         return state, dict(sequence=len(files), event_sha256=previous, authorization_sha256=seal), head
     except (WorkflowError, KeyError, TypeError, AttributeError, OSError, OverflowError):
         _fail('TASK_JOURNAL_CORRUPT')
@@ -1929,8 +2145,10 @@ def _mutate(task_manifest, kind, payload):
         state, tail, head = _replay(path)
         before = copy.deepcopy(state)
         result = _apply(state, kind, payload)
+        if kind == 'increase_budget':
+            payload = dict(authorization=result)
         bounded_endpoint = any(_endpoint_attempt(state, attempt) or _regional_attempt(state, attempt) for attempt in state['attempts'].values())
-        if (kind == 'import_task_history' or bounded_endpoint) and state != before:
+        if (kind in ('import_task_history', 'increase_budget') or bounded_endpoint) and state != before:
             content = dict(sequence=tail['sequence'] + 1, previous_sha256=tail['event_sha256'], kind=kind, payload=payload)
             if len(encoded(dict(**content, sha256=_digest(content)))) > 5 * 1024 * 1024:
                 _fail()
@@ -1985,10 +2203,10 @@ def inspect_task(task_manifest):
         exposure = _exposure(state)
         with localcontext() as context:
             context.prec = 512
-            available = Decimal(state['authorization']['cap_usd']) - exposure
+            available = Decimal(_effective_cap(state)) - exposure
         state.update(task_manifest=str(path), sequence=tail['sequence'], recovery_required=tail != head,
-                     cap_usd=state['authorization']['cap_usd'], reserved_total_usd=_money(exposure),
-                     available_estimate_usd=_money(available), delivery_allowed=False,
+                     cap_usd=_effective_cap(state), reserved_total_usd=_format_money(exposure),
+                     available_estimate_usd=_format_money(available), delivery_allowed=False,
                      uncertainty=dict(invoice_verified=False, external_provider_costs='unverified_outside_this_journal',
                                       budget_basis=state['authorization']['budget_basis'],
                                       uncertain_operations=[name for name, operation in {**state['operations'], **state['imports']}.items()
@@ -2002,12 +2220,20 @@ def inspect_task(task_manifest):
         return state
 
 
+def increase_budget(task_manifest, authorization):
+    """Record caller-verified new human consent; IDs/hashes do not prove it."""
+    return _mutate(task_manifest, 'increase_budget', dict(authorization=authorization))
+
+
 def bind_run(task_manifest, run):
     return _mutate(task_manifest, 'bind_run', dict(run=run))
 
 
 def begin_attempt(task_manifest, run_id, attempt_id, effective_descriptor, max_attempts=2, correction=None, *,
-                  source_attempt=None, strategy_scope='target', endpoint_plan_sha256=None, regional_plan_sha256=None):
+                  source_attempt=None, strategy_scope='target', endpoint_plan_sha256=None, regional_plan_sha256=None,
+                  raw_review_policy=None):
+    if isinstance(effective_descriptor, dict) and effective_descriptor.get('schema') == _VIEW_SCHEMA and 'guide_inputs' not in effective_descriptor:
+        _fail('TASK_SOURCE_MISMATCH')
     payload = dict(run_id=run_id, attempt_id=attempt_id, effective_descriptor=effective_descriptor,
                    max_attempts=max_attempts, correction=correction, source_attempt=source_attempt)
     if strategy_scope != 'target':
@@ -2016,6 +2242,8 @@ def begin_attempt(task_manifest, run_id, attempt_id, effective_descriptor, max_a
         payload['endpoint_plan_sha256'] = endpoint_plan_sha256
     if regional_plan_sha256 is not None:
         payload['regional_plan_sha256'] = regional_plan_sha256
+    if raw_review_policy is not None:
+        payload['raw_review_policy'] = raw_review_policy
     return _mutate(task_manifest, 'begin_attempt', payload)
 
 

@@ -373,6 +373,37 @@ test("submit validates ids and returned queue URLs, and definite 4xx never resub
   assert.equal(posts,1);
 });
 
+test("a rejected submission records only its HTTP status and resumes offline", async () => {
+  for (const status of [401, 403, 422, 429]) {
+    const context = await fixture();
+    await price(context);
+    const marker = "private-response-fixture";
+    let posts = 0;
+    const first = await runCommand("execute", context.dir, {
+      key: "test-key",
+      now: () => 1_800_000_000_001,
+      fetchImpl: async (_url, options) => {
+        assert.equal(options.method, "POST");
+        posts++;
+        return jsonResponse({ detail: marker }, { status, headers: { "x-debug": marker } });
+      },
+    });
+    assert.equal(first.state, "REMOTE_REJECTED");
+    const saved = state(context.dir);
+    assert.equal(saved.submit_http_status, status);
+    assert.equal(JSON.stringify(saved).includes(marker), false);
+    assert.equal(JSON.stringify(first).includes(marker), false);
+    const next = await runCommand("execute", context.dir, {
+      key: "test-key",
+      fetchImpl: () => { posts++; throw new Error("terminal rejection contacted the provider"); },
+    });
+    assert.equal(next.state, "REMOTE_REJECTED");
+    assert.equal(next.retry_safe, false);
+    assert.deepEqual(state(context.dir), saved);
+    assert.equal(posts, 1);
+  }
+});
+
 test("valid request ID is durable for every unsafe optional queue URL", async (t) => {
   const cases=[
     ["status_url host",{status_url:"https://evil.example/req_recoverable/status"}],
@@ -496,6 +527,156 @@ test("H3 archives are reparsed before cap gate and padded estimate is enforced",
     let posts=0;const r=await runCommand("execute",c.dir,{key:"test-key",fetchImpl:async()=>{posts++;throw new Error("no");}});
     assert.equal(r.block_reason,archive?"PRICE_RECEIPT_INVALID":"COST_CAP_EXCEEDED");assert.equal(posts,0);
   }
+});
+
+const PUBLIC_PRICE_TIME = Date.parse("2026-11-25T12:00:00Z");
+// Published Pricing paragraphs captured from the two model pages on 2026-11-25.
+const H3_TERMS = "Billing is calculated per second of video generated. Through **October 31, 2026**, the **35%** promotional discount applies: **$0.0325** at **480p**, **$0.052** at **768p**, and **$0.104** at **1080p** per second. From **November 1 through November 15, 2026**, get **30% off** standard rates: **$0.035** at **480p**, **$0.056** at **768p**, and **$0.112** at **1080p** per second. During the November promotion, **5 seconds** of video at **768p** costs **$0.28**. From **November 16, 2026**, standard rates are **$0.05**, **$0.08**, and **$0.16** per second at **480p**, **768p**, and **1080p**, respectively. Contact your sales representative to discuss permanent discounted pricing.";
+const NANO_TERMS = "Your request will cost **$0.08** per image. For **$1.00**, you can run this model **12** times. 2K and 4K outputs will be charged at **1.5** times and **2** times the standard rate, respectively. 0.5K (512px) resolution outputs will be charged at **0.75** times the standard rate. If web search is used, an additional **$0.015** will be charged. If high thinking is used, an additional **$0.002** will be charged. **Note: Pricing is subject to change.**";
+
+function markdownFor(model, terms = model === H3 ? H3_TERMS : NANO_TERMS) {
+  return [
+    "# Model documentation", "", "## Overview", "",
+    "- **Endpoint**: `https://fal.run/" + model + "`", "- **Model ID**: `" + model + "`", "",
+    "## Pricing", "", terms, "", "For more details, see [fal.ai pricing](https://fal.ai/pricing).", "",
+    "## API Information", "", "### Input Schema", "",
+    "- **`image_urls`** (`list<string>`, _optional_):",
+    "- **`thinking_level`** (`Enum`, _optional_):",
+    "  Controls thinking effort ('minimal' or 'high') and requests thought summaries. Omit to use the provider default ('minimal'); thinking cannot be disabled.",
+    "", "```text", "## Pricing", "$0.0001", "```", "",
+    "## Additional Resources", "", "- Any other model: `https://fal.ai/models/<endpoint-id>/llms.txt`", "",
+  ].join("\r\n");
+}
+
+function modelPage(model, alterLink = (link) => link) {
+  const canonical = `https://fal.ai/models/${model}`;
+  const link = `<link rel="alternate" type="text/markdown" href="${canonical}/llms.txt"/>`;
+  return `<html><head></head><body><div hidden><p>Billing is calculated from historical data.</p></div><link rel="canonical" href="${canonical}"/>${alterLink(link)}</body></html>`;
+}
+
+async function publishedPricing(c, { api, html, markdown, mime = "text/markdown; charset=utf-8", now = PUBLIC_PRICE_TIME, headers, htmlMime = "text/html" } = {}) {
+  const model = c.config.model, canonical = `https://fal.ai/models/${model}`;
+  const calls = [];
+  const result = await runCommand("pricing", c.dir, { key: "test-key", now: () => now, fetchImpl: async (url, init) => {
+    calls.push({url, init});
+    if (url === "https://api.fal.ai/v1/models/pricing?endpoint_id=" + encodeURIComponent(model)) {
+      return jsonResponse(api ?? apiPricing(model, { unit_price: model === H3 ? .0375 : .08 }));
+    }
+    if (url === canonical) return new Response(html ?? modelPage(model), {headers: {"content-type": htmlMime}});
+    if (url === canonical + "/llms.txt") return new Response(markdown ?? markdownFor(model), {headers: {"content-type": mime, ...headers}});
+    throw Error("Unexpected fetch");
+  }});
+  return {result, calls};
+}
+
+test("declared official Markdown archives and replays H3 standard and Nano 2K prices", async (t) => {
+  for (const [model, apiBase, publicBase, effective, units, estimate] of [
+    [H3, .0375, .05, .08, 6, .48], [NANO, .08, .08, .12, 1, .12],
+  ]) await t.test(model, async () => {
+    const c = model === H3 ? await h3Fixture() : await fixture();
+    const markdown = markdownFor(model);
+    const {result, calls} = await publishedPricing(c, {markdown});
+    assert.equal(result.state, "PRICED", result.block_reason);
+    assert.equal(result.estimated_cost_usd, estimate);
+    assert.equal(calls.length, 3);
+    assert.ok(calls.every(({init}) => init.method === "GET" && init.redirect === "error" && init.signal));
+    assert.ok(calls.slice(1).every(({init}) => new Headers(init.headers).get("authorization") === null));
+    const dir = path.join(c.dir, "pricing-receipts");
+    const receipt = JSON.parse(fs.readFileSync(path.join(dir, receiptNames(c.dir)[0])));
+    assert.equal(receipt.reserved_units, units);
+    assert.equal(receipt.base_unit_price_usd, apiBase);
+    assert.equal(receipt.effective_unit_price_usd, effective);
+    assert.equal(receipt.sources[1].selected.base_unit_price_usd, publicBase);
+    assert.equal(receipt.sources[1].source_url, `https://fal.ai/models/${model}/llms.txt`);
+    assert.equal(receipt.sources[1].body_sha256, sha(Buffer.from(markdown)));
+    assert.deepEqual(fs.readFileSync(path.join(dir, receipt.sources[1].archive_file)), Buffer.from(markdown));
+    let posts = 0;
+    const executed = await runCommand("execute", c.dir, {key: "test-key", now: () => PUBLIC_PRICE_TIME + 1, fetchImpl: async (_url, init) => {
+      if (init.method === "POST") { posts++; return jsonResponse({request_id: "offline-pricing-test"}); }
+      return jsonResponse({status: "IN_QUEUE"});
+    }});
+    assert.equal(executed.state, "IN_QUEUE", executed.block_reason);
+    assert.equal(posts, 1);
+  });
+});
+
+test("official alternate discovery rejects hidden, wrong, duplicated or incoherent declarations before fetching Markdown", async () => {
+  for (const change of [
+    (s) => "<!--" + s + "-->", (s) => "<script>" + s + "</script>", (s) => "<template>" + s + "</template>",
+    (s) => "<div hidden>" + s + "</div>", (s) => s.replace("<link", "<link hidden"),
+    (s) => s.replace("fal.ai/models", "example.com/models"), (s) => s.replace("/llms.txt", "/other.md"),
+    (s) => s + s, (s) => s.replace("text/markdown", "text/plain"),
+  ]) {
+    const c = await h3Fixture();
+    const {result, calls} = await publishedPricing(c, {html: modelPage(H3, change)});
+    assert.equal(result.block_reason, "PRICE_NOT_VERIFIABLE");
+    assert.equal(calls.length, 2);
+  }
+  const c = await h3Fixture();
+  const html = modelPage(H3).replace("</body>", "<p>Video costs $0.05 per second at 480p, $0.08 per second at 768p.</p></body>");
+  const {result, calls} = await publishedPricing(c, {html});
+  assert.equal(result.block_reason, "PRICE_NOT_VERIFIABLE");
+  assert.equal(calls.length, 2);
+});
+
+test("official Markdown refuses unsupported costs, ambiguous dates, representations and identities", async () => {
+  const cases = [
+    [H3, {now: Date.parse("2026-11-15T23:59:59Z")}],
+    [H3, {markdown: markdownFor(H3, H3_TERMS.replace("November 15, 2026", "November 17, 2026"))}],
+    [H3, {markdown: markdownFor(H3, H3_TERMS.replace("November 16, 2026", "November 31, 2026"))}],
+    [H3, {markdown: markdownFor(H3, H3_TERMS + " Additional 768p fees may apply.")}],
+    [H3, {markdown: markdownFor(H3, H3_TERMS.replace("$0.08**", "$0.00**"))}],
+    [H3, {api: apiPricing(H3, {unit_price: .06})}], [H3, {api: apiPricing(H3, {unit_price: 0})}],
+    [H3, {api: apiPricing(H3, {unit: "videos"})}], [H3, {mime: "text/html"}],
+    [H3, {api: apiPricing(H3, {unit_price: .0375, resolution_multipliers: {"768P": 4}})}],
+    [H3, {api: {...apiPricing(H3, {unit_price: .0375}), has_more: true, next_cursor: "next"}}],
+    [NANO, {api: apiPricing(NANO, {unit_price: .08, billing_type: "variable"})}],
+    [H3, {markdown: markdownFor(H3).replace("https://fal.run/minimax", "https://example.com/minimax")}],
+    [H3, {markdown: markdownFor(H3).replace("**Model ID**: `minimax", "**Model ID**: `wrong")}],
+    [H3, {markdown: markdownFor(H3) + "\n## Pricing\nmalformed"}],
+    [H3, {markdown: markdownFor(H3) + "\n### Pricing\nAdditional variable charges apply."}],
+    [H3, {markdown: markdownFor(H3).replace("## Pricing", "  - **Model ID**: `different/model`\n\n## Pricing")}],
+    [H3, {markdown: markdownFor(H3).replace("## Pricing\r\n", "<!-- ## Pricing -->\r\n")}],
+    [H3, {markdown: markdownFor(H3).replace("## Pricing\r\n", "```example\r\n## Pricing\r\n").replace("## API Information", "```\r\n## API Information")}],
+    [NANO, {markdown: markdownFor(NANO, NANO_TERMS + " All 2K edits incur an additional $0.10.")}],
+    [NANO, {markdown: markdownFor(NANO, NANO_TERMS.replace("1.5", "1.6"))}],
+    [NANO, {markdown: markdownFor(NANO, NANO_TERMS.replace("per image", "per second"))}],
+    [NANO, {markdown: markdownFor(NANO).replace("provider default ('minimal')", "provider default ('high')")}],
+    [NANO, {markdown: markdownFor(NANO).replace("thinking cannot be disabled.", "thinking cannot be disabled.\n  - Default: `\"high\"`")}],
+  ];
+  for (const [model, options] of cases) {
+    const c = model === H3 ? await h3Fixture() : await fixture();
+    const {result} = await publishedPricing(c, options);
+    assert.equal(result.block_reason, "PRICE_NOT_VERIFIABLE", JSON.stringify(options));
+    assert.equal(fs.existsSync(path.join(c.dir, "submission.claim")), false);
+  }
+});
+
+test("published 768p precision cannot understate the cap before submission", async () => {
+  const c = await h3Fixture(true, .48);
+  const markdown = markdownFor(H3, H3_TERMS.replace("$0.08**", "$0.08000000000007**"));
+  const {result} = await publishedPricing(c, {markdown});
+  assert.equal(result.estimated_cost_usd, .48000000000042);
+  let calls = 0;
+  const executed = await runCommand("execute", c.dir, {key: "test-key", now: () => PUBLIC_PRICE_TIME + 1, fetchImpl: async () => { calls++; }});
+  assert.equal(executed.block_reason, "COST_CAP_EXCEEDED");
+  assert.equal(calls, 0);
+});
+
+test("official Markdown rejects an altered archived tariff even with a matching new body digest", async () => {
+  const c = await h3Fixture();
+  const {result} = await publishedPricing(c);
+  assert.equal(result.state, "PRICED", result.block_reason);
+  const dir = path.join(c.dir, "pricing-receipts"), receiptPath = path.join(dir, receiptNames(c.dir)[0]);
+  const receipt = JSON.parse(fs.readFileSync(receiptPath));
+  const newBody = markdownFor(H3, H3_TERMS.replace("$0.08**", "$0.10**"));
+  fs.writeFileSync(path.join(dir, receipt.sources[1].archive_file), newBody);
+  receipt.sources[1].body_sha256 = sha(Buffer.from(newBody));
+  fs.writeFileSync(receiptPath, JSON.stringify(receipt));
+  let calls = 0;
+  const executed = await runCommand("execute", c.dir, {key: "test-key", now: () => PUBLIC_PRICE_TIME + 1, fetchImpl: async () => { calls++; }});
+  assert.equal(executed.block_reason, "PRICE_RECEIPT_INVALID");
+  assert.equal(calls, 0);
 });
 
 test('new endpoint cannot be selected through legacy v3 single-source config',async()=>{

@@ -21,6 +21,8 @@ try:
 except ImportError:
     bridge = None
 
+_OMITTED = object()
+
 
 def digest(value):
     return hashlib.sha256(value).hexdigest()
@@ -40,9 +42,11 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(raised.exception.code,'SEEDREAM_DECODER_CHANGED')
             fixed.assert_called_once_with(message,False)
 
-    def build_fixture(self, route='sheet'):
+    def build_fixture(self, route='sheet', *, sheet_policy=_OMITTED, attempt_policy=None,
+                      view_action=None, guide_generation=None, config_edit=None):
         self.assertIsNotNone(bridge, 'private managed bridge is missing')
         self.route = route
+        self.config_edit = config_edit
         self.temp = tempfile.TemporaryDirectory(prefix='sprite-bridge-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -51,9 +55,16 @@ class BridgeTests(unittest.TestCase):
         self.source = self.run_root / 'source.png'
         Image.new('RGBA', (16, 16), (80, 110, 140, 255)).save(self.source)
         self.original = digest(self.source.read_bytes())
+        action = view_action or ('view_guide' if guide_generation else 'run')
+        orientation = 'front' if view_action or guide_generation else 'left'
+        requirements = {'frames': 1 if guide_generation else 8}
+        if view_action == 'walk_turn':
+            requirements['start_orientation'] = 'left'
+        if guide_generation:
+            requirements['guide_generation'] = guide_generation
         self.task = ledger.create_task(self.root / 'tasks', dict(task_id='human1', cap_usd='1',
             budget_basis='fal_operational_reservations', allowed_operations=list(ledger.OPERATION_KINDS), evidence_ref='user:7'),
-            [dict(target_id='wolf', source_sha256=self.original, action='run', orientation='left', requirements={'frames': 8})])
+            [dict(target_id='wolf', source_sha256=self.original, action=action, orientation=orientation, requirements=requirements)])
         self.ref = dict(schema='sprite_task_ref_v1', task_id='human1', task_manifest=self.task['task_manifest'],
                         authorization_sha256=self.task['authorization_sha256'], target_id='wolf')
         self.attempt_id = 'run1:attempt-01'
@@ -64,24 +75,46 @@ class BridgeTests(unittest.TestCase):
         self.primary = self.attempt_root / 'primary'
         self.primary.mkdir()
         self.scope = dict(run_id='run1', source=dict(path=str(self.source), sha256=self.original, original_path=str(self.source)),
-                          request=dict(action='run', orientation='left', frames=8, route=route, loop=True, pixel_art=True, task_ref=self.ref),
+                          request=dict(action=action, orientation=orientation, **requirements, route=route,
+                                       loop=view_action not in ('walk_turn','attack'), pixel_art=True, task_ref=self.ref),
                           authorization=dict(request_authorized=True, max_cost_usd=1.0, max_generation_attempts=2))
+        if view_action:
+            req = self.scope['request']
+            req['motion_profile'] = {'schema': 'directional_action_v1'}
+            req['view_guides'] = {'original_sha256': self.original}
+            for role, angle in ([('start','left'),('end','front')] if view_action == 'walk_turn' else [('start','front')]):
+                view_path = self.run_root / ('view-' + role + '.png')
+                Image.new('RGBA',(16,16),(8 if role == 'start' else 128,65,90,255)).save(view_path)
+                view_hash = digest(view_path.read_bytes())
+                report = dict(original_sha256=self.original,guide_sha256=view_hash,source_orientation='left',
+                              orientation=angle,support='left_contact',identity='Head shape retained.',angle='Shoulder angle verified.',
+                              support_observation='Left heel contacts the floor.',equipment=[],
+                              anchors=[dict(name=label,original=[[1,y],[8,y]],guide=[[2,y],[9,y]]) for y,label in [(4,'head width'),(7,'chest width')]])
+                req['view_guides'][role] = dict(orientation=angle,sha256=view_hash,support='left_contact',review=report)
+            attempt_policy = 'directional_action_v1'
+        if sheet_policy is not _OMITTED:
+            self.scope['request'].update(sheet_review_policy=sheet_policy, columns=4, rows=2, frame_ms=100)
         self.scope_hash = scope_sha(self.scope)
         self.manifest_path = self.run_root / 'run-manifest.json'
         self.write(self.run_root / 'scope.json', self.scope)
         (self.run_root / 'scope.sha256').write_text(self.scope_hash + '\n')
         ledger.bind_run(self.task['task_manifest'], dict(run_id='run1', target_id='wolf', scope_sha256=self.scope_hash,
                                                        manifest_path=str(self.manifest_path)))
-        self.strategy = ledger.begin_attempt(self.task['task_manifest'], 'run1', self.attempt_id,
-             dict(route=route, model='fal-ai/nano-banana-2/edit' if route == 'sheet' else 'minimax/h3-max/image-to-video', conditioning='single_source',
-                  inputs=[dict(role='source', sha256=self.original)]))
+        strategy = (ledger.view_generation_descriptor(self.scope['request'], self.original) if view_action else
+                    dict(route=route, model='fal-ai/nano-banana-2/edit' if route == 'sheet' else 'minimax/h3-max/image-to-video',
+                         conditioning='single_source', inputs=[dict(role='source', sha256=self.original)]))
+        self.strategy = ledger.begin_attempt(self.task['task_manifest'], 'run1', self.attempt_id, strategy, raw_review_policy=attempt_policy)
         self.manifest = dict(schema_version=3, mode='whole_sheet', **self.scope, authorization_scope_sha256=self.scope_hash,
                              attempts=[dict(index=1, attempt_id=self.attempt_id, jobs={})], state='GENERATING')
         actual_source = self.source
         if route == 'video':
             from sheet_video import prepare_source
-            prepared = prepare_source(self.source, self.attempt_root / 'prepared-source.png', pixel_art=True)
+            prepared = prepare_source(self.run_root / 'view-start.png' if view_action else self.source,
+                                      self.attempt_root / 'prepared-source.png', pixel_art=True)
             self.manifest['attempts'][0]['prepared'] = prepared
+            if view_action == 'walk_turn':
+                self.manifest['attempts'][0]['prepared_end'] = prepare_source(self.run_root / 'view-end.png',
+                    self.attempt_root / 'prepared-end.png',pixel_art=True)
             actual_source = Path(prepared['path'])
         self.primary_config, self.primary_node_sha = self.make_config(self.primary, 'primary', actual_source)
         self.primary_receipt = self.make_receipt(self.primary, self.primary_config, self.primary_node_sha, '.2', '.3')
@@ -119,10 +152,14 @@ class BridgeTests(unittest.TestCase):
                   else dict(sync_mode=False))
         if role == 'primary' and self.route == 'video':
             inputs = dict(prompt='continuous gait', duration=5, resolution='768P', prompt_expansion_mode='balanced',
-                          enable_safety_checker=True, sync_mode=False, end_image_same_as_start=True)
+                          enable_safety_checker=True, sync_mode=False, end_image_same_as_start=self.scope['request']['loop'])
         config = dict(schema_version=3, model=('fal-ai/nano-banana-2/edit' if self.route == 'sheet' else 'minimax/h3-max/image-to-video') if role == 'primary' else 'fal-ai/ideogram/remove-background',
                       source=dict(path=str(source), sha256=digest(source.read_bytes())), input=inputs,
                       authorization=dict(request_authorized=True, scope_sha256=self.scope_hash, task_context=context), max_cost_usd=1.0)
+        if role == 'primary' and self.scope['request']['action'] == 'walk_turn':
+            config['end_source'] = {k:self.manifest['attempts'][0]['prepared_end'][k] for k in ('path','sha256')}
+        if self.config_edit:
+            self.config_edit(config)
         self.write(directory / 'config.json', config)
         # Actual Node numeric/stringification semantics, not a Python imitation.
         node = Path.home() / '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node.exe'
@@ -209,12 +246,16 @@ class BridgeTests(unittest.TestCase):
             function(*args)
         self.assertEqual(code, failure.exception.code)
 
-    def cleanup(self):
+    def cleanup(self, *, review_evidence=None):
         bridge.before_submit(self.message(before=True))
         ledger.record_outcome(self.task['task_manifest'], self.primary_id,
                               dict(status='completed', provider_request_id='known-primary', evidence='verified raw'))
         raw = self.primary / ('raw.png' if self.route == 'sheet' else 'raw.mp4')
-        if self.route == 'sheet':
+        if self.scope['request'].get('sheet_review_policy'):
+            from test_sheet_images import make_grid
+            with Image.open(make_grid(self.root, count=8, columns=4, rows=2)) as poses:
+                poses.convert('RGB').save(raw)
+        elif self.route == 'sheet':
             Image.new('RGB', (16, 16), (80, 110, 140)).save(raw)
         else:
             # Byte-identity fixture only. The facade/Node own real MP4 decoding.
@@ -228,6 +269,8 @@ class BridgeTests(unittest.TestCase):
         directory.mkdir()
         cleanup_source = raw
         evidence = dict(parent_operation_id=self.primary_id, parent_request_id='known-primary', parent_raw_sha256=raw_sha)
+        if review_evidence is not None:
+            evidence.update(review_evidence(raw))
         if self.route == 'video':
             sampling = self.attempt_root / 'sampling'
             sampling.mkdir()
@@ -266,6 +309,45 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(result['outcome_status'])
         self.assertEqual(self.primary_binding['binding_sha256'], result['binding_sha256'])
         self.assertEqual(before, {str(path): path.read_bytes() for path in self.root.rglob('*') if path.is_file()})
+
+    def test_guided_h3_real_bridge_reconstructs_both_ends_before_submit_and_known_id_resume(self):
+        for action in ('walk_turn','attack'):
+            self.build_fixture('video',view_action=action)
+            self.assertEqual('CONTEXT_VERIFIED', bridge.check_context(self.message())['state'])
+            self.assertTrue(bridge.before_submit(self.message(before=True))['submit_allowed'])
+            ledger.record_outcome(self.task['task_manifest'],self.primary_id,dict(status='pending',evidence='queue',provider_request_id='view-id'))
+            self.primary_receipt['path'].unlink()
+            self.assertEqual('view-id',bridge.check_context(self.message())['provider_request_id'])
+            self.assertFalse(bridge.before_submit(self.message(before=True))['submit_allowed'])
+            paths = [(self.run_root/'view-start.png','VIEW_GUIDE_TAMPERED'),
+                     (self.attempt_root/'prepared-source.png','TASK_SOURCE_PROVENANCE_MISMATCH')]
+            if action == 'walk_turn':
+                paths.extend([(self.run_root/'view-end.png','VIEW_GUIDE_TAMPERED'),
+                              (self.attempt_root/'prepared-end.png','TASK_SOURCE_PROVENANCE_MISMATCH')])
+            for path,code in paths:
+                original = path.read_bytes()
+                path.write_bytes(original + b'mutation')
+                self.blocked(code,bridge.check_context,self.message())
+                path.write_bytes(original)
+
+    def test_bridge_rejects_turn_downgrade_even_when_new_config_is_reserved_and_bound(self):
+        for name, edit in [('omit endpoint', lambda c: c.pop('end_source')),
+                           ('duplicate start', lambda c: c.update(end_source=c['source'])),
+                           ('reuse old loop toggle', lambda c: c['input'].update(end_image_same_as_start=True))]:
+            with self.subTest(name=name):
+                self.build_fixture('video',view_action='walk_turn',config_edit=edit)
+                with self.assertRaises(bridge.WorkflowError):
+                    bridge.before_submit(self.message(before=True))
+                self.assertFalse(ledger.inspect_task(self.task['task_manifest'])['operations'][self.primary_id]['submission_started'])
+
+    def test_nano_guide_ratio_is_authorized_only_for_the_single_pose_scope(self):
+        for variant, ratio, accepted in [(None,'1:1',False), ('single_pose_v1','16:9',False),
+                                         ('single_pose_v1','1:1',True), (None,'16:9',True)]:
+            self.build_fixture(guide_generation=variant, config_edit=lambda c: c['input'].update(aspect_ratio=ratio))
+            if accepted:
+                self.assertTrue(bridge.before_submit(self.message(before=True))['submit_allowed'])
+            else:
+                self.blocked('TASK_SCOPE_MISMATCH',bridge.before_submit,self.message(before=True))
 
     def test_pending_history_diagnoses_before_absent_executable_setup(self):
         from test_sheet_task_workflow import history_fixture
@@ -400,6 +482,71 @@ class BridgeTests(unittest.TestCase):
         value['primary_operation_id'] = 'other-primary'
         self.write(plan_path, value)
         self.blocked('TASK_PLAN_INVALID', bridge.check_context, self.message(directory))
+
+    def test_sealed_sheet_policy_must_match_ledger_before_primary_marker(self):
+        self.build_fixture(sheet_policy='opaque_sheet_v1')
+        self.blocked('TASK_SCOPE_MISMATCH', bridge.before_submit, self.message(before=True))
+        self.assertFalse(ledger.inspect_task(self.task['task_manifest'])['operations'][self.primary_id]['submission_started'])
+
+    def test_sheet_policy_cannot_be_empty_or_attached_to_a_video(self):
+        for route, policy in (('sheet', None), ('video', 'opaque_sheet_v1')):
+            with self.subTest(route=route):
+                self.build_fixture(route, sheet_policy=policy)
+                self.blocked('TASK_SCOPE_MISMATCH', bridge.before_submit, self.message(before=True))
+                self.assertFalse(ledger.inspect_task(self.task['task_manifest'])['operations'][self.primary_id]['submission_started'])
+
+    def test_primary_with_sheet_policy_recovers_after_unused_cleanup_is_released(self):
+        self.build_fixture(sheet_policy='opaque_sheet_v1', attempt_policy='opaque_sheet_v1')
+        try:
+            result = bridge.before_submit(self.message(before=True))
+        except ledger.WorkflowError as error:
+            self.fail('The initial primary needs only its sealed policy: ' + error.code)
+        self.assertTrue(result['submit_allowed'])
+        ledger.record_outcome(self.task['task_manifest'], self.primary_id,
+                              dict(status='completed', provider_request_id='sheet-id', evidence='downloaded alpha PNG'))
+        ledger.release_unsubmitted(self.task['task_manifest'], self.cleanup_id, 'source already has alpha')
+        recovered = bridge.before_submit(self.message(before=True))
+        self.assertFalse(recovered['submit_allowed'])
+        self.assertEqual(recovered['provider_request_id'], 'sheet-id')
+        self.assertEqual(ledger.inspect_task(self.task['task_manifest'])['reserved_total_usd'], '0.3')
+
+    def test_opaque_sheet_cleanup_missing_review_cannot_mark_even_with_completed_primary(self):
+        self.build_fixture(sheet_policy='opaque_sheet_v1', attempt_policy='opaque_sheet_v1')
+        directory = self.cleanup()
+        self.blocked('RAW_APPROVAL_REQUIRED', bridge.before_submit, self.message(directory, before=True))
+        self.assertFalse(ledger.inspect_task(self.task['task_manifest'])['operations'][self.cleanup_id]['submission_started'])
+
+    def test_opaque_sheet_cleanup_rechecks_the_bound_review_digest_before_submit(self):
+        import opaque_sheet_review as review
+        self.build_fixture(sheet_policy='opaque_sheet_v1', attempt_policy='opaque_sheet_v1')
+        attempt = self.manifest['attempts'][0]
+
+        def approve(raw):
+            review.prepare(self.manifest, attempt, raw)
+            info = review.context(self.manifest, attempt)
+            checks = {name: dict(status='pass', frames=info['frames'], notes=f'Offline inspection of the test cells for {name}.')
+                      for name in info['checks']}
+            path = review.write_receipt(self.manifest, attempt,
+                dict(target_sha256=info['target_sha256'], decision='pass', checks=checks))
+            attempt['raw_review_sha256'] = digest(path.read_bytes())
+            return dict(raw_review_sha256=attempt['raw_review_sha256'])
+
+        directory = self.cleanup(review_evidence=approve)
+        self.assertEqual(bridge.check_context(self.message(directory))['state'], 'CONTEXT_VERIFIED')
+        path = review.folder(self.manifest, attempt) / 'review.json'
+        original = path.read_bytes()
+        report = json.loads(original)
+        first = next(iter(report['checks'].values()))
+        first['notes'] = 'A replacement observation about the same synthetic frames.'
+        self.write(path, report)
+        attempt['raw_review_sha256'] = digest(path.read_bytes())
+        self.write_manifest()
+        self.blocked('RAW_REVIEW_TAMPERED', bridge.before_submit, self.message(directory, before=True))
+        self.assertFalse(ledger.inspect_task(self.task['task_manifest'])['operations'][self.cleanup_id]['submission_started'])
+        path.write_bytes(original)
+        attempt['raw_review_sha256'] = digest(original)
+        self.write_manifest()
+        self.assertTrue(bridge.before_submit(self.message(directory, before=True))['submit_allowed'])
 
     def test_cleanup_parent_request_and_raw_cannot_be_replaced(self):
         directory = self.cleanup()

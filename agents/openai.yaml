@@ -1,8 +1,7 @@
 interface:
   display_name: "Tower Sprite Pipeline"
-  short_description: "Generate directional sprites from isolated PNGs"
-  default_prompt: "Use $tower-sprite-pipeline to animate this isolated character PNG in one action and orientation."
+  short_description: "Build and review directional sprite sheets and GIFs"
+  default_prompt: "Use $tower-sprite-pipeline with my character PNG to plan the requested action and view, then produce a reviewed sprite sheet and GIF."
 
 policy:
   allow_implicit_invocation: true
-

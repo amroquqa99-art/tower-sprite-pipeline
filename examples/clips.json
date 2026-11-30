@@ -1,0 +1,98 @@
+{
+  "quarry-guardian": {
+    "canvas": [
+      1254,
+      1254
+    ],
+    "frame_ms": 100,
+    "loop": true,
+    "preview_height": 256,
+    "sha256": {
+      "source.png": "1c3b0fee928bad7c8053a17d716799e0b072d8a98920b9d88bc604adbd4e5d9d",
+      "guide-right.png": "c80c20ce3df1d8e19f75debbe0a10ddaaf71b28af330f41ce038b6414dbe0dc2",
+      "approved.gif": "82f3f61853728e9fc8717ec8874b67ff5b2ad2ed6242408a2060c24e13519706",
+      "sprite-sheet.png": "b5336babb4ffbc552441be2d39fb548ff5dd3c8d4ceeaa4f135a379aeee83477"
+    },
+    "rgba_sha256": [
+      "5ef1f1cb38e719ed182347f8abb1e9b25e0228c4764a3531124ce4bbe3869292",
+      "8100fd9477db0b990394a9a5c12e69e227187218f636a2faa65354f88f0a23d0",
+      "ae2b32ef11e5b090bc2f21ada5df45dc5fe5970423dabe1dec1c8a645a592756",
+      "accc2db0e145611ea34ccbd0af5af4108ff684c38cbe0b158f4939c1d7447310",
+      "88b7dc2edef43127372758627180dfd4b1928ded0db4f7c09ac276290cc26dcb",
+      "690ccff5ab45e20257fc936ca3e237517f07ac1500e426107fd1b62c5caa6a2b",
+      "30070a00e796809a06536558291baa6bc42f11a4e2d613c638eef745e0244bf4",
+      "4725fc94539dc24d45763b49e97a688937b3f4886166c79198562d1e3dca51b2"
+    ]
+  },
+  "copperback-boar": {
+    "canvas": [
+      860,
+      768
+    ],
+    "frame_ms": 100,
+    "loop": true,
+    "preview_height": 256,
+    "sha256": {
+      "source.png": "88ce3b30847f39134d0967972ec7000b48d6299b44569659733cf53f6bdc9753",
+      "guide-right.png": "39086e33fcfad6efa48eb361091e8c772deb9656ca775d3f5f8012380941604a",
+      "approved.gif": "66d5be5dfe50892034d1287f8a761a5a6a708ae7e82289bc212085fa5106b290",
+      "sprite-sheet.png": "884eff95d1cdac982798386db165a1a030f319292e72d88ba519d4e233efa426"
+    },
+    "rgba_sha256": [
+      "4d84eb7cb58c335b3bcc3e9062f5edde5e32f326339cbefce93629451bc3c377",
+      "dd90ef13b0a9f6c78b5a9994f048ae53e16081ecaacba15a7f8f5a5d12311891",
+      "d502dcc8d0f96469918de9ad002f54fc15fc8736d9c0447aeebe94eb3ffa1b3b",
+      "882c4f354aea7c5c39979ba14c3fc084c4ffd0934893bd7c3f1029632219db23",
+      "a977394cdb7cd3fac0d9d94a8638013e03be8523901fdcba6e3f6b17c6b5ca55",
+      "f18aa053c82c40245c62ab2885735ab59d6b2ba9c26c17d96bd6a5e63c3e50d7",
+      "9ec80a0fb7d6792a784ebe05b062fe02e3dec0cd0d00b3b285ba3df853e306c0",
+      "9a2cee399d022789159b7ec96d3606785cce1a10c15e93c2a5d82a7bffec5811"
+    ]
+  },
+  "zombie-sword": {
+    "canvas": [
+      1254,
+      1254
+    ],
+    "frame_ms": 150,
+    "loop": false,
+    "preview_height": 256,
+    "sha256": {
+      "approved.gif": "b0578b6440ab70303471fcf6385ec61f87beae23db3b397dae150b84e33ae42a",
+      "sprite-sheet.png": "acde0c66e39be3ac2953edb5fbd57b69ca522ed74e409f4b7947948ad2f7f41b"
+    },
+    "rgba_sha256": [
+      "cead3495960ca773aef2c767ef983ba557347da762cced5539c5769e7ed6deb9",
+      "64704a0664881b7c63a81978b17c3169eb836d63d8a3cdbea7996f6d25e0d47e",
+      "80acf4c88d63dad5948924944f74382434a3e84151bb6d9c6f06f4178b262618",
+      "d9735928343b551340af1fb60aab9e7da46ff0179139e5ac5b5d340c7b3c7b5f",
+      "1e48095bd3be7a759c1da5db989bc5d9d15e23d271cb4ea4d382c4c20fd9b6a4",
+      "e0d0fdc18a1f28ebd3ce3410b9c0417f8221d84dcf188401f275f34ca0cd7cae",
+      "862ef2b8506970a576f570f6fb803898ba483bfbdcd83029fcf8e383eaf1b005",
+      "2335aa2700f40ce730f600747245bd3f4c6eb012b31bbde6b9910e7948ff48be"
+    ]
+  },
+  "wolf-bite": {
+    "canvas": [
+      216,
+      231
+    ],
+    "frame_ms": 150,
+    "loop": false,
+    "preview_height": 231,
+    "sha256": {
+      "approved.gif": "c8e9a6a0bdcca53200c2ccfc3c397d49e07906ba5551bfd2204f269260cf7f1c",
+      "sprite-sheet.png": "b450beb2fadadbaa4e362215f2798ef7d32344745833ae75807160739681a341"
+    },
+    "rgba_sha256": [
+      "72819a002a119f443aad5f8641ec7f6729fb1571c20ec87f795fa814e40eee26",
+      "bf879c65078b45dd0e0c255dc58c248a2f2cefcbed25e6db17354cf748c1fa15",
+      "e7b85e3bad947bc9d70368e1d27ba6a21399052f9063df46949f621de69a0f8f",
+      "5fbc13c11e9e4813181bc542ce6312b9e939978d93dfb9067ef76c83bffa6823",
+      "1391d989b37aaa819d424f4fa98a0728d22478ca0421151e2a54b6140484a23d",
+      "d938849f1d2c9538db9028805e6b4cec7fbc18537962ad92ade5acba20042764",
+      "c376cbe20f68a0ce8cdab6e3b4d2a8b102ea308c8a102d8a9184b7cc8d76a161",
+      "223cf7105b5d9bc63a8c5c9ac254bcfbe5c0c5381ef4083606dabaeb51492dae"
+    ]
+  }
+}

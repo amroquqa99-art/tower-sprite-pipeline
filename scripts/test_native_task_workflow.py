@@ -62,13 +62,33 @@ class NativeTaskTests(unittest.TestCase):
                 if support['point'] is not None:support['point'][1]+=i%2
         return report
 
-    def derive(self,result,**kwargs):
+    def derive(self,result,*,anchor_x=30,**kwargs):
         annotation={'schema_version':1,'artifact_set_sha256':result['artifact_set_sha256'],
-            'reference':{'name':'torso midpoint','description':NOTE,'source_point':[30,30]},
-            'frames':[{'frame':i+1,'sha256':sha_file(p),'point':[30+i,30+i%2]}
+            'reference':{'name':'torso midpoint','description':NOTE,'source_point':[anchor_x,30]},
+            'frames':[{'frame':i+1,'sha256':sha_file(p),'point':[anchor_x+i,30+i%2]}
                 for i,p in enumerate(result['artifact_paths']['frames'])]}
         path=self.root/('anchors-'+uuid.uuid4().hex+'.json');write(path,annotation)
         return alignment.align_manifest(result['run_manifest'],path,output_root=self.root/'derived',**kwargs)
+
+    def test_fixed_canvas_conflict_reports_minimum_before_creating_a_child(self):
+        self.context=task_options(self.root,self.recipe.parent/'source.png',requirements={'canvas':[64,64]})
+        parent=self.parent();before=self.state()
+        # The fixture's rightmost pixel is x=39+i. With this synthetic point
+        # at 7+i, centering on a 64px canvas places that pixel outside at 64.
+        result=self.derive(parent,anchor_x=7)
+        self.assertEqual(result['block_reason'],'ALIGNMENT_TARGET_CANVAS_CONFLICT')
+        self.assertEqual(result['target_canvas'],[64,64]);self.assertEqual(result['minimum_canvas'],[65,64])
+        self.assertIsNone(result['run_manifest']);self.assertFalse(result['delivery_allowed'])
+        self.assertFalse((self.root/'derived').exists());self.assertEqual(self.state(),before)
+        # At 8+i the outside pixel lands on the last column of the fixed canvas.
+        fits=self.derive(parent,anchor_x=8)
+        self.assertEqual(generic.inspect(fits['run_manifest'])['state'],generic.READY)
+        self.assertEqual(read(fits['run_manifest'])['request']['canvas'],[64,64])
+
+    def test_managed_alignment_may_expand_when_target_has_no_canvas_requirement(self):
+        child=self.derive(self.parent(),anchor_x=7)
+        self.assertEqual(generic.inspect(child['run_manifest'])['state'],generic.READY)
+        self.assertEqual(read(child['run_manifest'])['request']['canvas'],[65,64])
 
     def child_review(self,result,failed=None):
         from test_sheet_review import VisualReviewTests

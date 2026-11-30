@@ -345,7 +345,7 @@ def load_context(run_manifest):
             or type(authorization['max_generation_attempts']) is not int or authorization['max_generation_attempts']!=(1 if q.get('effective_descriptor',{}).get('family')=='seedream45_wan_flf2v_cycle_v1' else 2)
             or isinstance(authorization['max_cost_usd'],bool) or not isinstance(authorization['max_cost_usd'],(int,float))
             or not math.isfinite(authorization['max_cost_usd']) or authorization['max_cost_usd']<=0
-            or Decimal(str(authorization['max_cost_usd']))>Decimal(task['authorization']['cap_usd'])):fail('TASK_SCOPE_MISMATCH')
+            or Decimal(str(authorization['max_cost_usd']))>Decimal(task['cap_usd'])):fail('TASK_SCOPE_MISMATCH')
     bound=dict(run_id=m['run_id'],target_id=task_ref['target_id'],scope_sha256=scope_sha(scope),manifest_path=str(path))
     if (task['task_id']!=task_ref['task_id'] or task['authorization_sha256']!=task_ref['authorization_sha256'] or not target
             or task['runs'].get(m['run_id'])!=bound or target['source_sha256']!=m['source']['sha256']

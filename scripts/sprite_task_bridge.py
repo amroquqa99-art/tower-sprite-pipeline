@@ -158,6 +158,12 @@ def _provenance(context):
             _keys(prepared, ('path', 'sha256', 'original_sha256', 'transform'), code='TASK_SOURCE_PROVENANCE_MISMATCH')
             _transform(prepared['transform'])
             _transform(evidence['transform'])
+            if 'view_guides' in context['scope']['request']:
+                # verify_prepared already reconstructed each guide from its own approved snapshot.
+                if (prepared['path'] != str(source) or prepared['sha256'] != record['input_sha256']
+                        or prepared['transform'] != evidence['transform']):
+                    _fail('TASK_SOURCE_PROVENANCE_MISMATCH')
+                return
             width, height = _png_size(root / 'source.png', 20 * 1024 * 1024)
             scale = min(1024 / width, 1024 / height)
             size = [max(1, round(width * scale)), max(1, round(height * scale))]
@@ -178,6 +184,20 @@ def _provenance(context):
     if kind != deferred['source_from']:
         _fail('TASK_SOURCE_PROVENANCE_MISMATCH')
     fields = ('parent_operation_id', 'parent_request_id', 'parent_raw_sha256')
+    request = context['scope']['request']
+    if kind == 'primary_raw_png' and 'sheet_review_policy' in request:
+        from opaque_sheet_review import receipt
+        fields += ('raw_review_sha256',)
+        _, digest, _ = receipt(context['manifest'], attempt, require_cleanup=True)
+        if evidence.get('raw_review_sha256') != digest:
+            _fail('RAW_REVIEW_TAMPERED')
+    elif kind == 'video_sample_grid_v1' and request.get('motion_profile'):
+        from action_video_review import candidate, receipt
+        fields += ('raw_review_sha256',)
+        _, digest, _ = receipt(context['manifest'], attempt, require_pass=True)
+        reviewed_grid = candidate(context['manifest'], attempt)[1]
+        if evidence.get('raw_review_sha256') != digest or reviewed_grid != attempt.get('sampling', {}).get('selection'):
+            _fail('RAW_REVIEW_TAMPERED')
     _keys(evidence, fields + (('selection_sha256', 'grid_sha256') if kind == 'video_sample_grid_v1' else ()),
           code='TASK_SOURCE_PROVENANCE_MISMATCH')
     parent_id = deferred['primary_operation_id']
@@ -250,7 +270,10 @@ def _context(message):
     if _hash(config_bytes) != message['config_file_sha256']:
         _fail('TASK_SUBMISSION_CONTEXT_MISMATCH')
     config = _json_bytes(config_bytes)
-    _keys(config, ('schema_version', 'model', 'source', 'input', 'authorization', 'max_cost_usd'), code='TASK_SCOPE_MISMATCH')
+    guided = 'view_guides' in request
+    turn_primary = guided and request['action'] == 'walk_turn' and role == 'primary'
+    _keys(config, ('schema_version', 'model', 'source', 'input', 'authorization', 'max_cost_usd') +
+          (('end_source',) if turn_primary else ()), code='TASK_SCOPE_MISMATCH')
     auth = config['authorization']
     _keys(auth, ('request_authorized', 'scope_sha256', 'task_context'), code='TASK_SCOPE_MISMATCH')
     _keys(config['source'], ('path', 'sha256'), code='TASK_SCOPE_MISMATCH')
@@ -299,6 +322,14 @@ def _context(message):
     ledger_attempt = state['attempts'][operation['attempt_key']]
     if ledger_attempt['run_id'] != scope['run_id'] or ledger_attempt['attempt_id'] != attempt_id:
         _fail('TASK_SCOPE_MISMATCH')
+    policy = (request.get('motion_profile', {}).get('schema') if request['route'] == 'video'
+              else request.get('sheet_review_policy'))
+    if 'sheet_review_policy' in request and (request['route'] != 'sheet' or policy != 'opaque_sheet_v1'):
+        _fail('TASK_SCOPE_MISMATCH')
+    if guided != (policy == 'directional_action_v1'):
+        _fail('TASK_SCOPE_MISMATCH')
+    if ledger_attempt.get('raw_review_policy') != policy:
+        _fail('TASK_SCOPE_MISMATCH')
     primary_id, cleanup_id = attempt_id + ':primary', attempt_id + ':cleanup'
     cleanup_plan = state['operations'].get(cleanup_id, {})
     if (ledger_attempt.get('plan_operation_ids') != sorted((primary_id, cleanup_id))
@@ -311,11 +342,33 @@ def _context(message):
             _fail('TASK_PLAN_INVALID')
     route = request['route']
     strategy = state['strategies'][operation['strategy_sha256']]['effective_descriptor']
-    if (route not in _MODELS or strategy != dict(route=route, model=_MODELS[route], conditioning='single_source',
-                                                inputs=[dict(role='source', sha256=target['source_sha256'])])
+    if route not in _MODELS:
+        _fail('TASK_SCOPE_MISMATCH')
+    expected_strategy = (ledger.view_generation_descriptor(request, target['source_sha256']) if guided else
+                         dict(route=route, model=_MODELS[route], conditioning='single_source',
+                              inputs=[dict(role='source', sha256=target['source_sha256'])]))
+    if (strategy != ledger.generation_mechanism(expected_strategy)
+            or ('guide_inputs' in ledger_attempt and ledger_attempt['guide_inputs'] != expected_strategy.get('guide_inputs'))
             or config['model'] != (_MODELS[route] if role == 'primary' else _CLEANUP)
             or operation['kind'] != ('provider_animation' if role == 'primary' else 'alpha_edge_cleanup')):
         _fail('TASK_SCOPE_MISMATCH')
+    single_pose = request['action'] == 'view_guide' and request.get('guide_generation') == 'single_pose_v1'
+    if role == 'primary' and route == 'sheet' and config['input'].get('aspect_ratio') != ('1:1' if single_pose else '16:9'):
+        _fail('TASK_SCOPE_MISMATCH')
+    if guided:
+        from sprite_view_guides import verify_prepared
+        verify_prepared(root, attempt, request, pixel_art=request['pixel_art'])
+        if ('prepared_end' in attempt) != ('end' in request['view_guides']):
+            _fail('TASK_SOURCE_PROVENANCE_MISMATCH')
+        if role == 'primary' and (type(request['loop']) is not bool
+                or config['input'].get('end_image_same_as_start') is not request['loop']
+                or (turn_primary and request['loop'])):
+            _fail('TASK_SCOPE_MISMATCH')
+        if turn_primary:
+            prepared = attempt['prepared_end']
+            if (config['end_source'] != dict(path=prepared['path'], sha256=prepared['sha256'])
+                    or config['source']['sha256'] == prepared['sha256']):
+                _fail('TASK_SOURCE_PROVENANCE_MISMATCH')
     binding = operation.get('execution_binding')
     if binding is None:
         _fail('TASK_OPERATION_NOT_MATERIALIZED')
@@ -325,11 +378,11 @@ def _context(message):
     source_path = _path(config['source']['path'], 'TASK_SOURCE_PROVENANCE_MISMATCH')
     if _hash(_bytes(source_path, 20 * 1024 * 1024, 'TASK_SOURCE_PROVENANCE_MISMATCH')) != message['source_sha256']:
         _fail('TASK_SOURCE_PROVENANCE_MISMATCH')
-    result = dict(job_dir=job_dir, root=root, attempt_dir=attempt_dir, role=role, route=route, config=config, scope=scope,
+    result = dict(job_dir=job_dir, root=root, attempt_dir=attempt_dir, role=role, route=route, config=config, scope=scope, manifest=manifest,
                   attempt=attempt, operation=operation, ledger=state, ref=ref, source_path=source_path)
     _provenance(result)
     if not operation['submission_started'] and not operation.get('provider_request_id'):
-        ledger.check_history_context(ref['task_manifest'], ref['target_id'], strategy if role == 'primary' else None)
+        ledger.check_history_context(ref['task_manifest'], ref['target_id'], expected_strategy if role == 'primary' else None)
     return result
 
 
@@ -410,7 +463,8 @@ def _receipt(context, message):
                 _fail('PRICE_RECEIPT_INVALID')
         else:
             selected = source['selected']
-            if source['source_url'] != 'https://fal.ai/models/' + model:
+            canonical = 'https://fal.ai/models/' + model
+            if source['source_url'] not in {canonical, canonical + '/llms.txt'}:
                 _fail('PRICE_RECEIPT_INVALID')
             if nano:
                 _keys(selected, ('base_unit_price_usd', 'resolution', 'resolution_multiplier'), code='PRICE_RECEIPT_INVALID')
@@ -420,7 +474,20 @@ def _receipt(context, message):
                 _keys(selected, ('base_unit_price_usd', 'resolution', 'effective_unit_price_usd'), code='PRICE_RECEIPT_INVALID')
                 if selected['resolution'] != '768P' or _decimal(selected['effective_unit_price_usd']) != _decimal(receipt['effective_unit_price_usd']):
                     _fail('PRICE_RECEIPT_INVALID')
-            if _decimal(selected['base_unit_price_usd']) != _decimal(receipt['base_unit_price_usd']):
+            account_base = _decimal(receipt['base_unit_price_usd'])
+            public_base = _decimal(selected['base_unit_price_usd'])
+            if source['source_url'] == canonical:
+                if public_base != account_base:_fail('PRICE_RECEIPT_INVALID')
+            else:
+                from generic_sprite_workflow import _markdown_public_rates, _verify_markdown_account_price
+                _verify_markdown_account_price(api, model)
+                try:public_text = archived.decode('utf-8')
+                except UnicodeError:_fail('PRICE_RECEIPT_INVALID')
+                rate = _decimal(selected['resolution_multiplier' if nano else 'effective_unit_price_usd'])
+                if (public_base, rate) != _markdown_public_rates(public_text, model, retrieved.date()):
+                    _fail('PRICE_RECEIPT_INVALID')
+                if video and account_base > public_base:_fail('PRICE_RECEIPT_INVALID')
+            if nano and public_base != account_base:
                 _fail('PRICE_RECEIPT_INVALID')
     with localcontext() as decimal_context:
         decimal_context.prec = 512

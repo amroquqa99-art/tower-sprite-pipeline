@@ -92,6 +92,74 @@ class SheetImagesTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, expected)
         return raised.exception
 
+    def test_square_video_grid_restores_source_pixels_and_shared_camera_bounce(self):
+        with tempfile.TemporaryDirectory() as folder_name:
+            root = Path(folder_name)
+            clean = Image.new("RGBA", (80, 40))
+            draw = ImageDraw.Draw(clean)
+            head = (170, 70, 40, 255)
+            draw.rectangle((10, 12, 15, 18), fill=head)
+            draw.rectangle((53, 16, 58, 22), fill=head)
+            draw.rectangle((60, 20, 67, 22), fill=(75, 150, 60, 255))
+            clean.save(root / "clean.png")
+            clean.convert("RGB").save(root / "sample-grid.png")
+            result = assemble_sheet(root / "clean.png", root / "out", frame_count=2, columns=2,
+                                    rows=1, canvas=(80, 40), grounded=False, source_video_grid=root / "sample-grid.png")
+            normalization = result["qa"]["normalization"]
+            self.assertEqual(normalization["scale"], 2)
+            self.assertTrue(normalization["video_scale"]["applied"])
+            # The 40px square camera has 10px padding above the original 2:1 canvas.
+            for name, expected in zip(result["artifact_paths"]["frames"], [(20, 4, 32, 18), (26, 12, 38, 26)]):
+                with Image.open(name) as image:
+                    self.assertEqual(color_bbox(image, head[:3]), expected)
+
+    def test_source_video_projection_rejects_content_that_cannot_fit_without_clipping(self):
+        with tempfile.TemporaryDirectory() as folder_name:
+            root = Path(folder_name)
+            clean = Image.new("RGBA", (80, 40))
+            draw = ImageDraw.Draw(clean)
+            draw.rectangle((9, 3, 16, 17), fill=(170, 70, 40, 255))
+            draw.rectangle((53, 15, 58, 29), fill=(75, 150, 60, 255))
+            clean.save(root / "clean.png")
+            clean.convert("RGB").save(root / "sample-grid.png")
+            self.assert_code("CELL_CLIPPED", assemble_sheet, root / "clean.png", root / "out",
+                             frame_count=2, columns=2, rows=1, canvas=(80, 40), grounded=False,
+                             source_video_grid=root / "sample-grid.png")
+            self.assertFalse((root / "out").exists())
+
+    def test_incompatible_video_grid_keeps_legacy_pixels_and_records_why(self):
+        with tempfile.TemporaryDirectory() as folder_name:
+            root = Path(folder_name)
+            raw = make_grid(root, count=2, columns=2, rows=1, size=(96, 32))
+            options = dict(frame_count=2, columns=2, rows=1, canvas=(72, 64), grounded=False)
+            legacy = assemble_sheet(raw, root / "legacy", **options)
+            self.assertNotIn("video_scale", legacy["qa"]["normalization"])
+            for name, size in (("different_dimensions", (64, 32)), ("non_square_cells", (96, 32))):
+                with self.subTest(cause=name):
+                    grid = root / (name + ".png")
+                    Image.new("RGB", size).save(grid)
+                    current = assemble_sheet(raw, root / name, source_video_grid=grid, **options)
+                    video_scale = current["qa"]["normalization"]["video_scale"]
+                    self.assertFalse(video_scale["applied"]); self.assertEqual(video_scale["reason"], name)
+                    self.assertEqual(current["qa"]["sha256"], legacy["qa"]["sha256"])
+
+    def test_unreadable_video_grid_reports_unavailable_projection(self):
+        with tempfile.TemporaryDirectory() as folder_name:
+            root = Path(folder_name)
+            raw = make_grid(root, count=2, columns=2, rows=1)
+            grid = root / "sample-grid.png"
+            with Image.open(raw) as image:
+                image.convert("RGB").save(grid)
+            payload = bytearray(grid.read_bytes())
+            idat = payload.index(b"IDAT")
+            checksum = idat + 4 + int.from_bytes(payload[idat - 4:idat], "big")
+            payload[checksum] ^= 1
+            grid.write_bytes(payload)
+            result = assemble_sheet(raw, root / "out", frame_count=2, columns=2, rows=1,
+                                    canvas=(64, 64), grounded=False, source_video_grid=grid)
+            details = result["qa"]["normalization"]["video_scale"]
+            self.assertFalse(details["applied"]); self.assertEqual(details["reason"], "grid_unavailable")
+
     def test_assembles_requested_artifacts_and_reopens_exact_gif_timing(self) -> None:
         with tempfile.TemporaryDirectory() as folder_name:
             folder = Path(folder_name)

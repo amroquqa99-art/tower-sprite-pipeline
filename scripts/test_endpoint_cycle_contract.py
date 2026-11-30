@@ -25,9 +25,9 @@ NO_MEDIA_RECORDED_BODY=Path(os.environ.get('TOWER_SPRITE_NO_MEDIA_FIXTURE', str(
 
 class EndpointFixture:
     """Real ledger/files; provider outcomes are explicitly synthetic offline data."""
-    def __init__(self,root,*,prepared_compression=6,video_size=64):
+    def __init__(self,root,*,prepared_compression=6,video_size=64,initial_cap='2',max_cost_usd=1.14,increased_cap=None):
         import endpoint_cycle_contract as e
-        self.e=e;self.video_size=video_size;self.root=Path(root)/'run1';self.root.mkdir();self.attempt=self.root/'attempt-01';self.attempt.mkdir()
+        self.e=e;self.video_size=video_size;self.max_cost_usd=max_cost_usd;self.root=Path(root)/'run1';self.root.mkdir();self.attempt=self.root/'attempt-01';self.attempt.mkdir()
         self.snap=self.root/'snapshots';self.snap.mkdir();self.path=self.root/'run-manifest.json'
         source=Image.new('RGBA',(1254,1254));source.paste((80,120,140,255),(400,200,850,1100))
         source.save(self.root/'source.png');self.source=sha_file(self.root/'source.png')
@@ -39,7 +39,9 @@ class EndpointFixture:
             prepared=Image.new('RGB',(2048,2048),(110,110,110));prepared.paste(image,(397,397),image.getchannel('A'));prepared.save(self.snap/out,compress_level=prepared_compression)
             proof_inputs.append(dict(role=role,original=e.ref(self.snap/name),prepared=e.ref(self.snap/out)))
         self.write(self.snap/'preparation-proof.json',dict(schema='sprite_endpoint_preparation_v1',policy='pose_canvas_2048_v1',transform=e.TRANSFORM,inputs=proof_inputs))
-        self.task=ledger.create_task(Path(root)/'tasks',dict(task_id='offline-endpoint',cap_usd='2',budget_basis='fal_operational_reservations',allowed_operations=list(ledger.OPERATION_KINDS),evidence_ref='Synthetic offline endpoint boundary'),[dict(target_id='golem',source_sha256=self.source,action='run',orientation='left',requirements=dict(frames=8))])
+        self.task=ledger.create_task(Path(root)/'tasks',dict(task_id='offline-endpoint',cap_usd=initial_cap,budget_basis='fal_operational_reservations',allowed_operations=list(ledger.OPERATION_KINDS),evidence_ref='Synthetic offline endpoint boundary'),[dict(target_id='golem',source_sha256=self.source,action='run',orientation='left',requirements=dict(frames=8))])
+        if increased_cap is not None:
+            ledger.increase_budget(self.task['task_manifest'],dict(schema='sprite_budget_increase_v1',increase_id='synthetic-endpoint-increase',task_id=self.task['task_id'],authorization_sha256=self.task['authorization_sha256'],expected_cap_usd=initial_cap,cap_usd=increased_cap,evidence_ref='Synthetic offline authorization only; not human consent.'))
         self.ref=dict(schema='sprite_task_ref_v1',task_id=self.task['task_id'],task_manifest=self.task['task_manifest'],authorization_sha256=self.task['authorization_sha256'],target_id='golem')
         self.aid='run1:attempt-01'
         for role in e.ROLES:(self.attempt/role).mkdir()
@@ -49,7 +51,7 @@ class EndpointFixture:
         self.write(self.root/'endpoint-plan.json',self.plan)
         self.descriptor=dict(schema='sprite_strategy_descriptor_v2',route='endpoint_cycle_v1',family='nano2_wan_flf2v_cycle_v1',model=e.MODELS['video_ab'],conditioning='pose_edit_then_opposite_endpoints',inputs=[dict(role='source',sha256=self.source)])
         request=dict(action='run',orientation='left',frames=8,frame_ms=100,loop=True,canvas=[2048,2048],columns=4,rows=2,pixel_art=True,grounded=False,route='endpoint_cycle_v1',strategy='endpoint_cycle_v1',task_ref=self.ref,effective_descriptor=self.descriptor,endpoint_plan_sha256=scope_sha(self.plan),alignment_policy='body_x_preserve_y_v1',ffmpeg_exe=e.resolve_ffmpeg())
-        self.scope=dict(run_id='run1',source=dict(path=str(self.root/'source.png'),sha256=self.source,original_path=str(self.root/'source.png')),request=request,authorization=dict(source='session_request',request_authorized=True,max_cost_usd=1.14,max_generation_attempts=2))
+        self.scope=dict(run_id='run1',source=dict(path=str(self.root/'source.png'),sha256=self.source,original_path=str(self.root/'source.png')),request=request,authorization=dict(source='session_request',request_authorized=True,max_cost_usd=self.max_cost_usd,max_generation_attempts=2))
         self.write(self.root/'scope.json',self.scope);(self.root/'scope.sha256').write_text(scope_sha(self.scope)+'\n')
         ledger.bind_run(self.task['task_manifest'],dict(run_id='run1',target_id='golem',scope_sha256=scope_sha(self.scope),manifest_path=str(self.path)))
         strategy=ledger.begin_attempt(self.task['task_manifest'],'run1',self.aid,self.descriptor)
@@ -71,7 +73,7 @@ class EndpointFixture:
         roles=['edit','identity'] if role=='pose_edit' else ['grid'] if role=='cleanup' else ['start','end']
         inputs=[dict(role=r,path=str(p),sha256=sha_file(p)) for r,p in zip(roles,paths)]
         options=dict(sync_mode=False) if role=='cleanup' else dict(prompt='Concrete pose material correction preserving actual body and near-far opposition.',resolution='2K',aspect_ratio='1:1',num_images=1,output_format='png',limit_generations=True,enable_web_search=False,sync_mode=False,safety_tolerance='4') if role=='pose_edit' else dict(prompt='One complete half stride with actual endpoints and unchanged material.',frames=81,fps=24,resolution='720p',aspect_ratio='1:1',steps=30,acceleration='none',prompt_expansion=False,enable_safety_checker=True)
-        config=dict(schema_version=4,route='endpoint_cycle_v1',role=role,model=e.MODELS[role],input_files=inputs,input=options,authorization=dict(request_authorized=True,task_context=dict(task_ref=self.ref,run_manifest=str(self.path),run_id='run1',attempt_id=self.aid,operation_id=self.aid+':'+role)),max_cost_usd=1.14)
+        config=dict(schema_version=4,route='endpoint_cycle_v1',role=role,model=e.MODELS[role],input_files=inputs,input=options,authorization=dict(request_authorized=True,task_context=dict(task_ref=self.ref,run_manifest=str(self.path),run_id='run1',attempt_id=self.aid,operation_id=self.aid+':'+role)),max_cost_usd=self.max_cost_usd)
         self.configs[role]=config;self.write(self.attempt/role/'config.json',config)
         return config
 
@@ -287,6 +289,55 @@ class SeedreamPublicationTests(unittest.TestCase):
 class EndpointContractTests(unittest.TestCase):
     def module(self):
         return importlib.import_module('endpoint_cycle_contract')
+
+    @unittest.skipUnless(SCHEMA_ROOT.is_dir(),'read-only reviewed endpoint schemas unavailable')
+    def test_budget_increase_accepts_fresh_scope_within_effective_cap(self):
+        e=self.module()
+        with tempfile.TemporaryDirectory(prefix='endpoint-effective-cap-') as temp:
+            f=EndpointFixture(temp,initial_cap='1',increased_cap='1.5',max_cost_usd=1.2)
+            try:
+                context=e.load_context(f.path)
+            except WorkflowError as error:
+                self.fail('Fresh synthetic local max 1.2 must fit effective task cap 1.5: '+str(error))
+            self.assertEqual(context['ledger']['authorization']['cap_usd'],'1')
+            self.assertEqual(context['ledger']['cap_usd'],'1.5')
+            self.assertEqual(context['manifest']['authorization']['max_cost_usd'],1.2)
+            e.validate_job(context,'pose_edit')
+
+    @unittest.skipUnless(SCHEMA_ROOT.is_dir(),'read-only reviewed endpoint schemas unavailable')
+    def test_budget_increase_rejects_fresh_scope_above_effective_cap(self):
+        e=self.module()
+        with tempfile.TemporaryDirectory(prefix='endpoint-over-effective-cap-') as temp:
+            f=EndpointFixture(temp,initial_cap='1',increased_cap='1.5',max_cost_usd=1.6)
+            with self.assertRaisesRegex(WorkflowError,'^TASK_SCOPE_MISMATCH$'):
+                e.load_context(f.path)
+
+    @unittest.skipUnless(SCHEMA_ROOT.is_dir(),'read-only reviewed endpoint schemas unavailable')
+    def test_budget_increase_keeps_existing_local_limit_and_scope_seal(self):
+        e=self.module()
+        with tempfile.TemporaryDirectory(prefix='endpoint-existing-local-cap-') as temp:
+            f=EndpointFixture(temp,initial_cap='1',max_cost_usd=0.95)
+            before=f.state();self.assertNotIn('budget_increases',before)
+            self.assertEqual(before['cap_usd'],'1')
+            context=e.load_context(f.path);e.validate_job(context,'pose_edit')
+            preserved={p:p.read_bytes() for p in (f.path,f.root/'scope.json',f.root/'scope.sha256')}
+            ledger.increase_budget(f.task['task_manifest'],dict(schema='sprite_budget_increase_v1',increase_id='synthetic-existing-run-increase',task_id=f.task['task_id'],authorization_sha256=f.task['authorization_sha256'],expected_cap_usd='1',cap_usd='1.5',evidence_ref='Synthetic offline authorization only; not human consent.'))
+            context=e.load_context(f.path);e.validate_job(context,'pose_edit')
+            self.assertEqual(context['ledger']['cap_usd'],'1.5')
+            self.assertEqual(context['manifest']['authorization']['max_cost_usd'],0.95)
+            self.assertEqual(context['ledger']['runs'],before['runs'])
+            self.assertEqual({p:p.read_bytes() for p in preserved},preserved)
+            config=copy.deepcopy(f.configs['pose_edit']);config['max_cost_usd']=1.2
+            f.write(f.attempt/'pose_edit/config.json',config)
+            with self.assertRaisesRegex(WorkflowError,'^TASK_SCOPE_MISMATCH$'):
+                e.validate_job(context,'pose_edit')
+            # Negative tamper only: never reseal or rebind this existing run.
+            altered=copy.deepcopy(f.scope);altered['authorization']['max_cost_usd']=1.2
+            f.write(f.root/'scope.json',altered)
+            with self.assertRaisesRegex(WorkflowError,'^TASK_SCOPE_MISMATCH$'):
+                e.load_context(f.path)
+            self.assertEqual((f.root/'scope.sha256').read_bytes(),preserved[f.root/'scope.sha256'])
+            self.assertEqual(f.state()['runs'],before['runs'])
 
     def no_media_body(self,size):
         value=dict(detail=[dict(loc=['body'],msg='Synthetic completed request with no media.',type='no_media_generated',url='https://fal.ai/docs/documentation/model-apis/errors',input=dict(padding=''))])

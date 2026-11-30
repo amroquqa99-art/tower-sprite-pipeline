@@ -27,13 +27,13 @@ Do not resolve a failed review by weakening its criteria or by marking an uninsp
 
 Include a meaningful regression for a code defect where feasible. Report exactly which checks ran and what remains untested.
 
-Use the exact commands and limitations in [VALIDATION.md](docs/VALIDATION.md). The publication ran selected offline tests; it does not claim the entire historical suite passed.
+Start with `python -B examples/build.py --check` and the tests that cover your change. The [validation record](docs/VALIDATION.md) lists the exercised modules, optional evidence and platform requirements.
 
 ## New evaluation examples
 
 State where the artwork came from, who can redistribute it, and under which terms. Keep code and media licensing separate.
 
-Describe the intended motion and the observed result. New examples should help expose limits, not only repeat cases that already worked.
+For a gallery contribution, include the source pose, its reproducible build instructions and a timing check. Specify the contact or recovery frame and which part of the motion a contributor should inspect. [Public examples](examples/README.md)
 
 ## Ideas and discussion
 

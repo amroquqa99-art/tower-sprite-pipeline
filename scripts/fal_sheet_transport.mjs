@@ -164,11 +164,11 @@ function validHash(value) {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 }
 
-function validateInput(model, input) {
+function validateInput(model, input, managed = false) {
   if (model === NANO) {
     if (!exactKeys(input, ["prompt", "resolution", "aspect_ratio", "num_images", "output_format", "limit_generations", "enable_web_search"])
       || typeof input.prompt !== "string" || input.prompt.trim() === "" || input.prompt.length > 10_000
-      || input.resolution !== "2K" || input.aspect_ratio !== "16:9" || input.num_images !== 1
+      || input.resolution !== "2K" || !(input.aspect_ratio === "16:9" || (managed && input.aspect_ratio === "1:1")) || input.num_images !== 1
       || input.output_format !== "png" || input.limit_generations !== true || input.enable_web_search !== false) throw failure("CONFIG_INVALID");
   } else if (model === CLEANUP) {
     if (!exactKeys(input, ["sync_mode"]) || input.sync_mode !== false) throw failure("CONFIG_INVALID");
@@ -186,6 +186,66 @@ function validateInput(model, input) {
   }
 }
 
+function directionalSources(root, config, sourceBytes) {
+  const pair = Object.hasOwn(config, "end_source");
+  const attemptDir = path.dirname(root), runDir = path.dirname(attemptDir);
+  const number = /^attempt-0([1-3])$/.exec(path.basename(attemptDir));
+  const scopePath = path.join(runDir, "scope.json");
+  if (path.basename(root) !== "primary" || !number || !fs.existsSync(scopePath) || config.model !== H3) {
+    if (pair) throw failure("TASK_SCOPE_MISMATCH");
+    return null;
+  }
+  const code = "TASK_SOURCE_PROVENANCE_MISMATCH";
+  const scopeRecord = readJsonFile(scopePath, code), scope = scopeRecord.value, request = scope?.request;
+  const guides = request?.view_guides;
+  if (!guides && !pair && request?.motion_profile?.schema !== "directional_action_v1") return null;
+  const task = config.authorization.task_context, scopeSha256 = sha256(scopeRecord.bytes);
+  const manifestPath = path.join(runDir, "run-manifest.json");
+  if (!isObject(guides) || !task || task.run_id !== path.basename(runDir) || task.run_id !== scope.run_id
+    || task.attempt_id !== `${task.run_id}:${path.basename(attemptDir)}` || task.operation_id !== task.attempt_id + ":primary"
+    || !samePath(task.run_manifest, manifestPath) || !canonicalBytes(task.task_ref).equals(canonicalBytes(request.task_ref))
+    || config.authorization.scope_sha256 !== scopeSha256 || regularBytes(path.join(runDir, "scope.sha256"), code, 128).toString().trim() !== scopeSha256) throw failure(code);
+  const manifestRecord = readJsonFile(manifestPath, code), manifest = manifestRecord.value;
+  const attempt = manifest?.attempts?.[Number(number[1])-1];
+  if (manifest?.schema_version !== 3 || manifest.mode !== "whole_sheet" || manifest.authorization_scope_sha256 !== scopeSha256
+    || ["run_id", "source", "request", "authorization"].some(key => !canonicalBytes(scope[key]).equals(canonicalBytes(manifest[key])))
+    || attempt?.index !== Number(number[1]) || attempt.attempt_id !== task.attempt_id) throw failure(code);
+  const turn = request.action === "walk_turn";
+  if (request.route !== "video" || (!turn && !["walk","attack"].includes(request.action))
+    || pair !== turn || Object.hasOwn(guides,"end") !== turn || Object.hasOwn(attempt,"prepared_end") !== turn
+    || typeof request.loop !== "boolean" || request.loop !== config.input.end_image_same_as_start || (turn && request.loop)
+    || guides.start?.orientation !== (turn ? request.start_orientation : request.orientation)
+    || (turn && (guides.end?.orientation !== request.orientation || guides.start.sha256 === guides.end.sha256))
+    || !isObject(scope.source) || !validHash(guides.original_sha256) || guides.original_sha256 !== scope.source.sha256
+    || !samePath(scope.source.path, path.join(runDir,"source.png"))
+    || sha256(regularBytes(scope.source.path, code, 20*1024*1024)) !== guides.original_sha256) throw failure(code);
+  let endBytes = null;
+  for (const role of turn ? ["start","end"] : ["start"]) {
+    const start = role === "start", prepared = start ? attempt.prepared : attempt.prepared_end;
+    const file = start ? config.source : config.end_source;
+    const location = path.join(attemptDir, start ? "prepared-source.png" : "prepared-end.png");
+    if (!exactKeys(file, ["path","sha256"]) || !validHash(file.sha256) || !isObject(prepared)
+      || file.path !== location || prepared.path !== location || prepared.sha256 !== file.sha256
+      || prepared.original_sha256 !== guides[role]?.sha256 || !validHash(prepared.original_sha256)
+      || sha256(regularBytes(path.join(runDir,`view-${role}.png`),code,20*1024*1024)) !== prepared.original_sha256) throw failure(code);
+    const bytes = start ? sourceBytes : regularBytes(file.path, code, 20*1024*1024);
+    const size = pngMetadata(bytes);
+    if (size.width !== 1024 || size.height !== 1024 || sha256(bytes) !== file.sha256) throw failure(code);
+    if (!start) {
+      if (file.sha256 === config.source.sha256) throw failure(code);
+      endBytes = bytes;
+    }
+  }
+  return {endBytes, scopeSha256, manifestSha256:sha256(manifestRecord.bytes)};
+}
+
+function verifyDirectionalFiles(context) {
+  if (!context.directional) return;
+  const fresh = loadContext(context.root);
+  if (fresh.configFileSha256 !== context.configFileSha256 || fresh.directional?.scopeSha256 !== context.directional.scopeSha256
+      || fresh.directional?.manifestSha256 !== context.directional.manifestSha256) throw failure("TASK_CONTEXT_CONFLICT");
+}
+
 function loadContext(jobDir) {
   const root = ensureJobDir(jobDir);
   const configRecord = readJsonFile(path.join(root, "config.json"), "CONFIG_INVALID");
@@ -194,6 +254,7 @@ function loadContext(jobDir) {
   if (config?.schema_version === 6) return loadRegionalContext(root, configRecord);
   if ([4,5].includes(config?.schema_version)) return loadEndpointContext(root, configRecord);
   const rootKeys = ["schema_version", "model", "source", "input", "authorization", "max_cost_usd"];
+  if (config?.model === H3 && Object.hasOwn(config, "end_source")) rootKeys.push("end_source");
   if (GUIDED_MODELS.has(config?.model)) rootKeys.push("driving_video");
   if (!exactKeys(config, rootKeys) || config.schema_version !== 3 || !MODELS.has(config.model)) throw failure("CONFIG_INVALID");
   if (!exactKeys(config.source, ["path", "sha256"]) || !validHash(config.source.sha256)) throw failure("CONFIG_INVALID");
@@ -204,11 +265,12 @@ function loadContext(jobDir) {
   if (managed) validateTaskContext(config.authorization.task_context);
   else rejectMissingManagedContext(root);
   if (typeof config.max_cost_usd !== "number" || !Number.isFinite(config.max_cost_usd) || config.max_cost_usd < 0) throw failure("CONFIG_INVALID");
-  validateInput(config.model, config.input);
+  validateInput(config.model, config.input, managed);
   const sourceMaximum = config.model === CLEANUP ? 10 * 1024 * 1024 : config.model === DREAM ? Math.floor(4.7 * 1024 * 1024) : 20 * 1024 * 1024;
   const sourceBytes = regularBytes(config.source.path, "SOURCE_INVALID", sourceMaximum);
   if (sha256(sourceBytes) !== config.source.sha256) throw failure("SOURCE_INVALID");
   const sourceMetadata = pngMetadata(sourceBytes);
+  const directional = directionalSources(root, config, sourceBytes);
   if (config.model === DREAM && (sourceMetadata.width < 480 || sourceMetadata.width > 1920 || sourceMetadata.height < 480 || sourceMetadata.height > 1080)) throw failure("SOURCE_INVALID");
   let guideBytes = null;
   let guideMetadata = null;
@@ -221,7 +283,7 @@ function loadContext(jobDir) {
       || guideMetadata.duration_seconds <= 0 || guideMetadata.duration_seconds > 10) throw failure("DRIVING_VIDEO_INVALID");
   }
   return {
-    root, config, managed, configSha256: sha256(canonicalBytes(config)), configFileSha256: sha256(configRecord.bytes), sourceBytes, sourceMetadata, guideBytes, guideMetadata,
+    root, config, managed, configSha256: sha256(canonicalBytes(config)), configFileSha256: sha256(configRecord.bytes), sourceBytes, sourceMetadata, guideBytes, guideMetadata, directional,
   };
 }
 
@@ -585,13 +647,20 @@ function parseAttributes(source) {
   return attributes;
 }
 
-function visiblePricingParagraphs(source, canonicalUrl) {
-  const markup = source.replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
+function modelPricingDocument(source, canonicalUrl) {
+  const styles = [];
+  const markup = source.replace(/<!--[\s\S]*?-->|<(script|style)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi, (_whole, tag, content) => {
+    if (tag?.toLowerCase() === "style") styles.push(content);
+    return "";
+  });
+  const css = endpointCssVisibility(styles);
   const voids = new Set(["area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"]);
-  const inert = new Set(["template","textarea","title","xmp","iframe","noembed","noframes"]);
+  const inert = new Set(["template","textarea","title","xmp","iframe","noembed","noframes","noscript"]);
   const stack = [];
   const paragraphs = [];
   const canonicals = [];
+  const alternates = [];
+  let canonicalMetadata = false;
   let paragraph = null;
   for (const token of markup.match(/<[^>]*>|[^<]+/g) ?? []) {
     if (!token.startsWith("<")) { if (paragraph !== null && !stack.at(-1)?.hidden) paragraph.text += token; continue; }
@@ -614,22 +683,31 @@ function visiblePricingParagraphs(source, canonicalUrl) {
     if (selfClosing && !voids.has(tag)) throw failure("PRICE_NOT_VERIFIABLE");
     const attributes = parseAttributes(attributeSource);
     const style = attributes.get("style");
-    const hidden = Boolean(stack.at(-1)?.hidden) || inert.has(tag) || attributes.has("hidden")
+    const hidden = Boolean(stack.at(-1)?.hidden) || inert.has(tag) || attributes.has("hidden") || attributes.has("inert") || css.hidden(tag, attributes)
       || attributes.get("aria-hidden")?.toLowerCase() === "true"
-      || (style !== null && /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)/i.test(style));
-    if (tag === "link" && !hidden && attributes.get("rel")?.toLowerCase().split(/\s+/).includes("canonical")) canonicals.push(attributes.get("href"));
+      || (typeof style === "string" && /(?:^|;)\s*(?:display\s*:\s*none|(?:content-)?visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0*)?)\s*(?:!important\s*)?(?:;|$)/i.test(style));
+    if (tag === "link" && !hidden) {
+      const rel = attributes.get("rel")?.toLowerCase().split(/\s+/) ?? [];
+      const metadata = stack.length === 2 && stack[0].tag === "html" && ["head", "body"].includes(stack[1].tag);
+      if (rel.includes("canonical")) {
+        canonicals.push(attributes.get("href"));
+        canonicalMetadata = metadata;
+      }
+      if (metadata && rel.includes("alternate") && attributes.get("type")?.toLowerCase() === "text/markdown") alternates.push(attributes.get("href"));
+    }
     const startsParagraph = tag === "p";
     if (startsParagraph) { if (paragraph !== null || selfClosing) throw failure("PRICE_NOT_VERIFIABLE"); paragraph = { text: "" }; }
     else if (paragraph !== null && !hidden) paragraph.text += " ";
     if (!selfClosing && !voids.has(tag)) stack.push({ tag, hidden, startsParagraph });
   }
   if (stack.length || paragraph !== null || canonicals.length !== 1 || canonicals[0] !== canonicalUrl) throw failure("PRICE_NOT_VERIFIABLE");
-  return paragraphs;
+  const markdownDeclared = !css.uncertain && canonicalMetadata && alternates.length === 1 && alternates[0] === canonicalUrl + "/llms.txt";
+  return { paragraphs, markdownDeclared };
 }
 
-function visibleNanoPricing(source) {
+function visibleNanoPricing(paragraphs) {
   const candidates = [];
-  for (const raw of visiblePricingParagraphs(source, NANO_PUBLIC_URL)) {
+  for (const raw of paragraphs) {
     const text = raw.replace(/&nbsp;|&#160;|&#xA0;/gi, " ").replace(/&#36;|&#x24;|&dollar;/gi, "$").replace(/\s+/g, " ").trim();
     const bases = [...text.matchAll(/Your request will cost\s*\$\s*([0-9]+(?:\.[0-9]+)?)\s*per image\b/gi)];
     const multipliers = [...text.matchAll(/2K and 4K outputs will be charged at\s*([0-9]+(?:\.[0-9]+)?)\s*times and\s*[0-9]+(?:\.[0-9]+)?\s*times the standard rate, respectively\b/gi)];
@@ -637,23 +715,185 @@ function visibleNanoPricing(source) {
       base: exactNumericDecimal(bases[0][1]), baseDecimal: normalizedDecimal(bases[0][1]),
       multiplier: exactNumericDecimal(multipliers[0][1]), multiplierDecimal: normalizedDecimal(multipliers[0][1]),
     });
-    else if (bases.length || multipliers.length) throw failure("PRICE_NOT_VERIFIABLE");
+    else if (bases.length || multipliers.length || /Your request will cost|2K and 4K outputs will be charged/i.test(text)) throw failure("PRICE_NOT_VERIFIABLE");
   }
-  if (candidates.length !== 1) throw failure("PRICE_NOT_VERIFIABLE");
-  return candidates[0];
+  if (candidates.length > 1) throw failure("PRICE_NOT_VERIFIABLE");
+  return candidates[0] ?? null;
 }
 
-function visibleH3Pricing(source) {
+function visibleH3Pricing(paragraphs) {
   const candidates = [];
-  for (const raw of visiblePricingParagraphs(source, H3_PUBLIC_URL)) {
+  for (const raw of paragraphs) {
     const text = raw.replace(/&nbsp;|&#160;|&#xA0;/gi, " ").replace(/&#36;|&#x24;|&dollar;/gi, "$").replace(/\s+/g, " ").trim();
     const matches = [...text.matchAll(/Video costs\s*\$\s*([0-9]+(?:\.[0-9]+)?)\s*per second at\s*480p\s*,\s*\$\s*([0-9]+(?:\.[0-9]+)?)\s*per second at\s*768p\b/gi)];
     if (matches.length === 1) candidates.push({base: exactNumericDecimal(matches[0][1]), baseDecimal: normalizedDecimal(matches[0][1]), high: exactNumericDecimal(matches[0][2]), highDecimal: normalizedDecimal(matches[0][2])});
     else if (matches.length || /Video costs/i.test(text)) throw failure("PRICE_NOT_VERIFIABLE");
   }
-  if (candidates.length !== 1) throw failure("PRICE_NOT_VERIFIABLE");
-  return candidates[0];
+  if (candidates.length > 1) throw failure("PRICE_NOT_VERIFIABLE");
+  return candidates[0] ?? null;
 }
+
+function markdownPricingSections(text, model) {
+  const sections = new Map();
+  let current, apiSection = false, fence = "", comment = false;
+  for (let line of text.split(/\r\n?|\n/)) {
+    if (fence) {
+      const close = /^ {0,3}([~`]+)[ \t]*$/.exec(line);
+      if (close && close[1].length >= fence.length && [...close[1]].every(c => c === fence[0])) fence = "";
+      continue;
+    }
+    let visible = "";
+    while (line.length) {
+      const index = line.indexOf(comment ? "-->" : "<!--");
+      if (index < 0) { if (!comment) visible += line; break; }
+      if (!comment) visible += line.slice(0, index);
+      line = line.slice(index + (comment ? 3 : 4));
+      comment = !comment;
+    }
+    const opening = /^ {0,3}(`{3,}|~{3,})/.exec(visible);
+    if (opening) { fence = opening[1]; continue; }
+    // This public document format uses plain Markdown. A raw HTML container can conceal headings or rates.
+    const prose = visible.replace(/(?<!`)`[^`]+`(?!`)/g, "");
+    if (/<\/?[A-Za-z][\w:-]*(?:\s[^<>]*)?\/?>/.test(prose)) throw failure("PRICE_NOT_VERIFIABLE");
+    const heading = /^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/.exec(visible);
+    if (heading) {
+      const level = heading[1].length, title = heading[2].toLowerCase();
+      if (level !== 2 && ["overview", "pricing"].includes(title)) throw failure("PRICE_NOT_VERIFIABLE");
+      if (level <= 2) {
+        apiSection = level === 2 && title === "api information";
+        current = level === 2 && ["overview", "pricing"].includes(title) ? title : null;
+      } else if (apiSection) {
+        current = title === "input schema" ? title : null;
+      } else if (current) {
+        sections.get(current).push(visible);
+        continue;
+      }
+      if (current) {
+        if (sections.has(current)) throw failure("PRICE_NOT_VERIFIABLE");
+        sections.set(current, []);
+      }
+    } else if (current) sections.get(current).push(visible);
+  }
+  const overview = sections.get("overview") ?? [];
+  for (const [label, value] of [["Endpoint", "https://fal.run/" + model], ["Model ID", model]]) {
+    const prefix = "- **" + label + "**:";
+    const fields = overview.map(line => line.replace(/^ {0,3}/, "").trimEnd()).filter(line => line.startsWith(prefix));
+    if (fields.length !== 1 || fields[0] !== prefix + " `" + value + "`") throw failure("PRICE_NOT_VERIFIABLE");
+  }
+  if (comment || fence || !sections.has("pricing")) throw failure("PRICE_NOT_VERIFIABLE");
+  const terms = sections.get("pricing").join(" ").replace(/\*\*/g, "").replace(/\s+/g, " ").trim()
+    .replace(/ For more details, see \[fal\.ai pricing\]\(https:\/\/fal\.ai\/pricing\)\.$/, "");
+  return {terms, inputSchema: (sections.get("input schema") ?? []).join("\n")};
+}
+
+const PRICE_NUMBER = "[0-9]+(?:\\.[0-9]+)?";
+const NANO_MARKDOWN_TERMS = new RegExp([
+  "^Your request will cost \\$(?<base>" + PRICE_NUMBER + ") per image\\. ",
+  "(?:For \\$" + PRICE_NUMBER + ", you can run this model [0-9]+ times\\. )?",
+  "2K and 4K outputs will be charged at (?<multiplier>" + PRICE_NUMBER + ") times and " + PRICE_NUMBER + " times the standard rate, respectively\\.",
+  "(?: 0\\.5K \\(512px\\) resolution outputs will be charged at " + PRICE_NUMBER + " times the standard rate\\.)?",
+  "(?: If web search is used, an additional \\$" + PRICE_NUMBER + " will be charged\\.)?",
+  "(?: If high thinking is used, an additional \\$(?<thinking>" + PRICE_NUMBER + ") will be charged\\.)?",
+  "(?: Note: Pricing is subject to change\\.)?$",
+].join(""));
+
+const MONTH_DAY = "[A-Za-z]+ [0-9]{1,2}";
+const FULL_DATE = MONTH_DAY + ", [0-9]{4}";
+const PROMOTION_RATES = "\\$" + PRICE_NUMBER + " at 480p, \\$" + PRICE_NUMBER + " at 768p, and \\$" + PRICE_NUMBER + " at 1080p per second\\. ";
+const H3_MARKDOWN_TERMS = new RegExp([
+  "^Billing is calculated per second of video generated\\. ",
+  "(?:Through (?<firstEnd>" + FULL_DATE + "), the " + PRICE_NUMBER + "% promotional discount applies: " + PROMOTION_RATES + ")?",
+  "(?:From (?<promoStart>" + MONTH_DAY + "(?:, [0-9]{4})?) through (?<promoEnd>" + FULL_DATE + "), get " + PRICE_NUMBER + "% off standard rates: " + PROMOTION_RATES + ")?",
+  "(?:During the (?<exampleMonth>[A-Za-z]+) promotion, [0-9]+ seconds of video at 768p costs \\$" + PRICE_NUMBER + "\\. )?",
+  "From (?<start>" + FULL_DATE + "), standard rates are \\$(?<base>" + PRICE_NUMBER + "), \\$(?<high>" + PRICE_NUMBER + "), and \\$(?<maximum>" + PRICE_NUMBER + ") per second at 480p, 768p, and 1080p, respectively\\.",
+  "(?: Contact your sales representative to discuss permanent discounted pricing\\.)?$",
+].join(""));
+
+const PRICE_MONTHS = "January February March April May June July August September October November December".split(" ");
+function utcPriceDate(value, fallbackYear) {
+  const fields = /^([A-Za-z]+) ([0-9]{1,2})(?:, ([0-9]{4}))?$/.exec(value);
+  const month = PRICE_MONTHS.indexOf(fields[1]), day = Number(fields[2]), year = Number(fields[3] ?? fallbackYear);
+  const stamp = Date.UTC(year, month, day);
+  if (year < 1000 || month < 0 || new Date(stamp).getUTCDate() !== day) throw failure("PRICE_NOT_VERIFIABLE");
+  return stamp;
+}
+
+function markdownPublicPricing(text, model, retrievedAt) {
+  const {terms, inputSchema} = markdownPricingSections(text, model);
+  if (model === NANO) {
+    const rates = NANO_MARKDOWN_TERMS.exec(terms)?.groups;
+    if (!rates) throw failure("PRICE_NOT_VERIFIABLE");
+    if (rates.thinking) {
+      const fields = inputSchema.split(/^(?=- \*\*`)/m).filter(field => field.startsWith("- **`thinking_level`** "));
+      if (fields.length !== 1 || !fields[0].includes("Omit to use the provider default ('minimal')")
+        || fields[0].match(/\bdefault\b/gi)?.length !== 1) throw failure("PRICE_NOT_VERIFIABLE");
+    }
+    return {base: exactNumericDecimal(rates.base), baseDecimal: normalizedDecimal(rates.base),
+      multiplier: exactNumericDecimal(rates.multiplier), multiplierDecimal: normalizedDecimal(rates.multiplier)};
+  }
+  const rates = H3_MARKDOWN_TERMS.exec(terms)?.groups;
+  if (!rates) throw failure("PRICE_NOT_VERIFIABLE");
+  const start = utcPriceDate(rates.start);
+  let lastPromoEnd = rates.firstEnd ? utcPriceDate(rates.firstEnd) : -Infinity;
+  if (rates.promoEnd) {
+    const end = utcPriceDate(rates.promoEnd), begin = utcPriceDate(rates.promoStart, new Date(end).getUTCFullYear());
+    if (begin <= lastPromoEnd || end < begin) throw failure("PRICE_NOT_VERIFIABLE");
+    lastPromoEnd = end;
+  }
+  if (start > retrievedAt || lastPromoEnd >= start || (rates.exampleMonth && (!rates.promoEnd || !rates.promoEnd.startsWith(rates.exampleMonth + " ")))) throw failure("PRICE_NOT_VERIFIABLE");
+  const base = exactNumericDecimal(rates.base), high = exactNumericDecimal(rates.high);
+  if (high < base || exactNumericDecimal(rates.maximum) < high) throw failure("PRICE_NOT_VERIFIABLE");
+  return {base, baseDecimal: normalizedDecimal(rates.base), high, highDecimal: normalizedDecimal(rates.high)};
+}
+
+function publicPriceSelection(model, url, body, api, retrievedAt) {
+  const canonicalUrl = model === H3 ? H3_PUBLIC_URL : NANO_PUBLIC_URL;
+  let text;
+  try { text = new TextDecoder("utf-8", {fatal:true}).decode(body); } catch { throw failure("PRICE_NOT_VERIFIABLE"); }
+  let parsed;
+  if (url === canonicalUrl) {
+    const document = modelPricingDocument(text, canonicalUrl);
+    parsed = model === H3 ? visibleH3Pricing(document.paragraphs) : visibleNanoPricing(document.paragraphs);
+    if (!parsed && document.markdownDeclared) return null;
+  } else if (url === canonicalUrl + "/llms.txt") {
+    if (!api.fixedUnitRate) throw failure("PRICE_NOT_VERIFIABLE");
+    parsed = markdownPublicPricing(text, model, retrievedAt);
+  }
+  if (!parsed) throw failure("PRICE_NOT_VERIFIABLE");
+  if (model === NANO) {
+    if (parsed.baseDecimal !== api.unitPriceDecimal || parsed.multiplierDecimal !== "1.5"
+      || (api.apiMultiplierDecimal !== null && api.apiMultiplierDecimal !== parsed.multiplierDecimal)) throw failure("PRICE_NOT_VERIFIABLE");
+    const effectiveDecimal = decimalProduct(parsed.baseDecimal, parsed.multiplierDecimal);
+    return {selected: {base_unit_price_usd: parsed.base, resolution: "2K", resolution_multiplier: parsed.multiplier},
+      effective: url === canonicalUrl ? money(parsed.base * parsed.multiplier) : exactNumericDecimal(effectiveDecimal), effectiveDecimal};
+  }
+  // The dated terminal standard rate bounds this resolution even when the account API base is lower.
+  if (url === canonicalUrl ? parsed.baseDecimal !== api.unitPriceDecimal : api.unitPrice > parsed.base) throw failure("PRICE_NOT_VERIFIABLE");
+  return {selected: {base_unit_price_usd: parsed.base, resolution: "768P", effective_unit_price_usd: parsed.high},
+    effective: url === canonicalUrl ? money(parsed.high) : parsed.high, effectiveDecimal: parsed.highDecimal};
+}
+
+async function fetchPublicPrice(model, api, retrievedAt, fetchImpl) {
+  const canonicalUrl = model === H3 ? H3_PUBLIC_URL : NANO_PUBLIC_URL;
+  for (const url of [canonicalUrl, canonicalUrl + "/llms.txt"]) {
+    const response = await fetchResponse(fetchImpl, url, {method: "GET", headers: {}}, 15_000, "PRICE_FETCH_FAILED");
+    if (!response.ok) throw failure("PRICE_FETCH_FAILED", true);
+    const mime = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+    if (url !== canonicalUrl && mime !== "text/markdown") throw failure("PRICE_NOT_VERIFIABLE");
+    const body = await boundedBytes(response, MAX_PRICING_BYTES, "PRICE_FETCH_FAILED", true);
+    const selection = publicPriceSelection(model, url, body, api, retrievedAt);
+    if (selection) return {url, body, ...selection};
+    if (mime !== "text/html") throw failure("PRICE_NOT_VERIFIABLE");
+  }
+  throw failure("PRICE_NOT_VERIFIABLE");
+}
+
+function quotedAmount(context, effective, effectiveDecimal, units, publicUrl) {
+  const amountDecimal = decimalProduct(effectiveDecimal, units);
+  const exact = context.managed || context.planning || publicUrl?.endsWith("/llms.txt");
+  return {amountDecimal, estimate: exact ? exactNumericDecimal(amountDecimal) : money(effective * units)};
+}
+
 function reservedUnitsFor(context) {
   return context.config.model === H3 ? context.config.input.duration + 1 : VIDEO_MODELS.has(context.config.model) ? Math.ceil(context.guideMetadata.duration_seconds) + 1 : context.config.input.num_images ?? 1;
 }
@@ -677,7 +917,14 @@ function selectedPrice(raw, model) {
     }
   }
   const unitPriceDecimal = normalizedDecimal(selected.unit_price);
-  return { unitPrice: exactNumericDecimal(unitPriceDecimal), unitPriceDecimal, unit: selected.unit, apiMultiplierDecimal };
+  const closedPage = exactKeys(raw, ["prices"]) || (exactKeys(raw, ["prices", "has_more", "next_cursor"])
+    && raw.has_more === false && raw.next_cursor === null);
+  const fields = ["endpoint_id", "currency", "unit", "unit_price"];
+  const nanoMultipliers = model === NANO && apiMultiplierDecimal !== null
+    && Object.keys(selected.resolution_multipliers).every(key => ["0.5K", "1K", "2K", "4K"].includes(key));
+  const fixedUnitRate = closedPage && raw.prices.length === 1
+    && (exactKeys(selected, fields) || (nanoMultipliers && exactKeys(selected, [...fields, "resolution_multipliers"])));
+  return { unitPrice: exactNumericDecimal(unitPriceDecimal), unitPriceDecimal, unit: selected.unit, apiMultiplierDecimal, fixedUnitRate };
 }
 
 function parsedApiPricing(bytes) {
@@ -1325,42 +1572,23 @@ async function pricing(context, fetchImpl, key, now) {
     source_url: requestUrl.toString(), retrieved_at: new Date(retrievedAt).toISOString(), body_sha256: sha256(apiBody.bytes), archive_file: apiArchiveFile,
     selected: { endpoint_id: context.config.model, currency: "USD", unit: selected.unit, unit_price_usd: selected.unitPrice },
   }];
-  let multiplier = 1;
   let publicBody = null;
+  let multiplier = null;
+  let effective = money(selected.unitPrice);
   let effectiveDecimal = selected.unitPriceDecimal;
-  if (context.config.model === NANO) {
-    const publicResponse = await fetchResponse(fetchImpl, NANO_PUBLIC_URL, { method: "GET", headers: {} }, 15_000, "PRICE_FETCH_FAILED");
-    if (!publicResponse.ok) throw failure("PRICE_FETCH_FAILED", true);
-    publicBody = await boundedBytes(publicResponse, MAX_PRICING_BYTES, "PRICE_FETCH_FAILED");
-    let html;
-    try { html = new TextDecoder("utf-8", { fatal: true }).decode(publicBody); } catch { throw failure("PRICE_NOT_VERIFIABLE"); }
-    const parsed = visibleNanoPricing(html);
-    if (parsed.baseDecimal !== selected.unitPriceDecimal || parsed.multiplierDecimal !== "1.5"
-      || (selected.apiMultiplierDecimal !== null && selected.apiMultiplierDecimal !== parsed.multiplierDecimal)) throw failure("PRICE_NOT_VERIFIABLE");
-    multiplier = parsed.multiplier;
-    effectiveDecimal = decimalProduct(parsed.baseDecimal, parsed.multiplierDecimal);
+  if ([NANO, H3].includes(context.config.model)) {
+    const price = await fetchPublicPrice(context.config.model, selected, retrievedAt, fetchImpl);
+    publicBody = price.body;
+    multiplier = price.selected.resolution_multiplier ?? null;
+    effective = price.effective;
+    effectiveDecimal = price.effectiveDecimal;
     sources.push({
-      source_url: NANO_PUBLIC_URL, retrieved_at: new Date(retrievedAt).toISOString(), body_sha256: sha256(publicBody), archive_file: publicArchiveFile,
-      selected: { base_unit_price_usd: parsed.base, resolution: "2K", resolution_multiplier: parsed.multiplier },
+      source_url: price.url, retrieved_at: new Date(retrievedAt).toISOString(), body_sha256: sha256(publicBody),
+      archive_file: publicArchiveFile, selected: price.selected,
     });
   }
-  if (context.config.model === H3) {
-    const response = await fetchResponse(fetchImpl, H3_PUBLIC_URL, {method:"GET", headers:{}}, 15_000, "PRICE_FETCH_FAILED");
-    if (!response.ok) throw failure("PRICE_FETCH_FAILED", true);
-    publicBody = await boundedBytes(response, MAX_PRICING_BYTES, "PRICE_FETCH_FAILED");
-    let html;
-    try { html = new TextDecoder("utf-8", {fatal:true}).decode(publicBody); } catch { throw failure("PRICE_NOT_VERIFIABLE"); }
-    const parsed = visibleH3Pricing(html);
-    if (parsed.baseDecimal !== selected.unitPriceDecimal) throw failure("PRICE_NOT_VERIFIABLE");
-    multiplier = parsed.high / parsed.base;
-    effectiveDecimal = parsed.highDecimal;
-    sources.push({source_url:H3_PUBLIC_URL, retrieved_at:new Date(retrievedAt).toISOString(), body_sha256:sha256(publicBody), archive_file:publicArchiveFile,
-      selected:{base_unit_price_usd:parsed.base, resolution:"768P", effective_unit_price_usd:parsed.high}});
-  }
   const reservedUnits = reservedUnitsFor(context);
-  const effective = money(selected.unitPrice * multiplier);
-  const amountDecimal = decimalProduct(effectiveDecimal, reservedUnits);
-  const estimate = context.managed || context.planning ? exactNumericDecimal(amountDecimal) : money(effective * reservedUnits);
+  const {amountDecimal, estimate} = quotedAmount(context, effective, effectiveDecimal, reservedUnits, sources[1]?.source_url);
   const receipt = context.planning ? {
     schema: "sprite_cleanup_planning_quote_v1", receipt_id: receiptId, plan_sha256: context.planSha256,
     model: CLEANUP, retrieved_at: new Date(retrievedAt).toISOString(), expires_at: new Date(retrievedAt + PRICE_MAX_AGE_MS).toISOString(),
@@ -1387,6 +1615,7 @@ async function pricing(context, fetchImpl, key, now) {
     sources,
   };
   const bytes = canonicalBytes(receipt);
+  verifyDirectionalFiles(context);
   const directory = receiptDirectory(context.root, context.planning);
   writeNewDurable(path.join(directory, apiArchiveFile), apiBody.bytes);
   if (publicBody !== null) writeNewDurable(path.join(directory, publicArchiveFile), publicBody);
@@ -1473,7 +1702,6 @@ function receiptForExecute(context, now) {
     const expires = Date.parse(receipt.expires_at);
     const video = VIDEO_MODELS.has(context.config.model);
     const expectedUnits = reservedUnitsFor(context);
-    const expectedMultiplier = context.config.model === NANO ? 1.5 : 1;
     const expectedApiUnits = video ? new Set(["seconds"]) : new Set(["image", "images"]);
     if (!exactKeys(receipt, receiptKeys)
       || !Number.isFinite(retrieved) || !Number.isFinite(expires) || expires - retrieved !== PRICE_MAX_AGE_MS
@@ -1502,46 +1730,23 @@ function receiptForExecute(context, now) {
     if (apiSource.selected.endpoint_id !== context.config.model || apiSource.selected.currency !== "USD"
       || apiSource.selected.unit !== reparsed.unit || apiSource.selected.unit_price_usd !== reparsed.unitPrice
       || receipt.api_unit !== reparsed.unit || !expectedApiUnits.has(reparsed.unit)) throw failure("PRICE_RECEIPT_INVALID");
-    let publicBase = reparsed.unitPrice;
+    let expectedEffective = money(reparsed.unitPrice);
     let effectiveDecimal = reparsed.unitPriceDecimal;
-    if (context.config.model === NANO) {
-      const publicSource = receipt.sources[1];
-      if (!exactKeys(publicSource, ["source_url", "retrieved_at", "body_sha256", "archive_file", "selected"])
-        || !exactKeys(publicSource.selected, ["base_unit_price_usd", "resolution", "resolution_multiplier"])
-        || publicSource.source_url !== NANO_PUBLIC_URL || publicSource.retrieved_at !== receipt.retrieved_at
-        || publicSource.archive_file !== `${receipt.receipt_id}.public.body` || !validHash(publicSource.body_sha256)
-        || path.basename(publicSource.archive_file) !== publicSource.archive_file) throw failure("PRICE_RECEIPT_INVALID");
-      const publicArchive = regularBytes(path.join(dir, publicSource.archive_file), "PRICE_RECEIPT_INVALID", MAX_PRICING_BYTES);
-      if (sha256(publicArchive) !== publicSource.body_sha256) throw failure("PRICE_RECEIPT_INVALID");
-      let publicText;
-      try { publicText = new TextDecoder("utf-8", { fatal: true }).decode(publicArchive); } catch { throw failure("PRICE_RECEIPT_INVALID"); }
-      let publicPricing;
-      try { publicPricing = visibleNanoPricing(publicText); } catch { throw failure("PRICE_RECEIPT_INVALID"); }
-      if (publicSource.selected.base_unit_price_usd !== publicPricing.base || publicSource.selected.resolution !== "2K"
-        || publicSource.selected.resolution_multiplier !== publicPricing.multiplier
-        || publicPricing.baseDecimal !== reparsed.unitPriceDecimal || publicPricing.multiplierDecimal !== "1.5"
-        || (reparsed.apiMultiplierDecimal !== null && reparsed.apiMultiplierDecimal !== publicPricing.multiplierDecimal)) throw failure("PRICE_RECEIPT_INVALID");
-      publicBase = publicPricing.base;
-      effectiveDecimal = decimalProduct(publicPricing.baseDecimal, publicPricing.multiplierDecimal);
+    if ([NANO, H3].includes(context.config.model)) {
+      const source = receipt.sources[1];
+      if (!exactKeys(source, ["source_url", "retrieved_at", "body_sha256", "archive_file", "selected"])
+        || source.retrieved_at !== receipt.retrieved_at || source.archive_file !== `${receipt.receipt_id}.public.body`
+        || !validHash(source.body_sha256)) throw failure("PRICE_RECEIPT_INVALID");
+      const publicBody = regularBytes(path.join(dir, source.archive_file), "PRICE_RECEIPT_INVALID", MAX_PRICING_BYTES);
+      if (sha256(publicBody) !== source.body_sha256) throw failure("PRICE_RECEIPT_INVALID");
+      try {
+        const price = publicPriceSelection(context.config.model, source.source_url, publicBody, reparsed, retrieved);
+        if (!price || !canonicalBytes(source.selected).equals(canonicalBytes(price.selected))) throw failure("PRICE_RECEIPT_INVALID");
+        expectedEffective = price.effective;
+        effectiveDecimal = price.effectiveDecimal;
+      } catch { throw failure("PRICE_RECEIPT_INVALID"); }
     }
-    if (context.config.model === H3) {
-      const pub = receipt.sources[1];
-      if (!exactKeys(pub,["source_url","retrieved_at","body_sha256","archive_file","selected"])
-        || !exactKeys(pub.selected,["base_unit_price_usd","resolution","effective_unit_price_usd"])
-        || pub.source_url !== H3_PUBLIC_URL || pub.retrieved_at !== receipt.retrieved_at
-        || pub.archive_file !== `${receipt.receipt_id}.public.body` || !validHash(pub.body_sha256)) throw failure("PRICE_RECEIPT_INVALID");
-      const bytes = regularBytes(path.join(dir,pub.archive_file),"PRICE_RECEIPT_INVALID",MAX_PRICING_BYTES);
-      if (sha256(bytes) !== pub.body_sha256) throw failure("PRICE_RECEIPT_INVALID");
-      let parsed;
-      try { parsed=visibleH3Pricing(new TextDecoder("utf-8",{fatal:true}).decode(bytes)); } catch { throw failure("PRICE_RECEIPT_INVALID"); }
-      if (parsed.baseDecimal !== reparsed.unitPriceDecimal || pub.selected.base_unit_price_usd !== parsed.base
-        || pub.selected.resolution !== "768P" || pub.selected.effective_unit_price_usd !== parsed.high) throw failure("PRICE_RECEIPT_INVALID");
-      publicBase = parsed.high;
-      effectiveDecimal = parsed.highDecimal;
-    }
-    const expectedEffective = money(publicBase * expectedMultiplier);
-    const amountDecimal = decimalProduct(effectiveDecimal, expectedUnits);
-    const expectedEstimate = context.managed ? exactNumericDecimal(amountDecimal) : money(expectedEffective * expectedUnits);
+    const {amountDecimal, estimate: expectedEstimate} = quotedAmount(context, expectedEffective, effectiveDecimal, expectedUnits, receipt.sources[1]?.source_url);
     if (receipt.base_unit_price_usd !== reparsed.unitPrice
       || receipt.effective_unit_price_usd !== expectedEffective || receipt.estimated_cost_usd !== expectedEstimate) throw failure("PRICE_RECEIPT_INVALID");
     if (context.managed && receipt.estimated_cost_usd_decimal !== amountDecimal) throw failure("PRICE_RECEIPT_INVALID");
@@ -1600,6 +1805,7 @@ function submissionInput(context) {
   if (context.config.model === CLEANUP) return { ...context.config.input, image_url: imageData };
   if (context.config.model === H3) {
     const {end_image_same_as_start, ...input} = context.config.input;
+    if (context.directional?.endBytes) return {...input, image_url:imageData, end_image_url:`data:image/png;base64,${context.directional.endBytes.toString("base64")}`};
     return {...input, image_url:imageData, ...(end_image_same_as_start ? {end_image_url:imageData} : {})};
   }
   const videoData = `data:video/mp4;base64,${context.guideBytes.toString("base64")}`;
@@ -2225,6 +2431,7 @@ async function dispatchKnown(context, fetchImpl, key, saved) {
 async function execute(context, fetchImpl, key, now, taskBridge) {
   let saved = readState(context.root);
   const ledger = context.managed ? await verifiedTaskBridge(context, "check-context", taskBridge) : null;
+  verifyDirectionalFiles(context);
   if (saved?.config_sha256 && saved.config_sha256 !== context.configSha256) throw failure("CONFIG_CHANGED_AFTER_SUBMISSION");
   if (isSeedreamPose(context)) {
     context.bindingSha256=ledger.binding_sha256;
@@ -2249,6 +2456,10 @@ async function execute(context, fetchImpl, key, now, taskBridge) {
   if (receipt.estimated_cost_usd > context.config.max_cost_usd) throw failure("COST_CAP_EXCEEDED");
   if (context.managed) {
     const permission = await verifiedTaskBridge(context, "before-submit", taskBridge, receipt, context.regional ? ledger?.regional_state_sha256 : ledger?.experiment_state_sha256);
+    if (context.directional) {
+      verifyDirectionalFiles(context);
+      if (permission.binding_sha256 !== ledger.binding_sha256) throw failure("TASK_CONTEXT_CONFLICT");
+    }
     if (context.regional && permission.binding_sha256 !== ledger.binding_sha256) throw failure("TASK_CONTEXT_CONFLICT");
     if (isSeedreamPose(context) && permission.binding_sha256 !== context.bindingSha256) throw failure("TASK_CONTEXT_CONFLICT");
     if (!permission.submit_allowed) {
@@ -2261,6 +2472,7 @@ async function execute(context, fetchImpl, key, now, taskBridge) {
     const instant = now();
     const age = instant - Date.parse(receipt.retrieved_at);
     if (!Number.isFinite(instant) || age < -PRICE_FUTURE_SKEW_MS || age > (context.regional ? REGIONAL_PRICE_TTL : PRICE_MAX_AGE_MS)) throw failure("PRICE_STALE");
+    if (context.directional && receiptForExecute(context, instant).receipt_sha256 !== receipt.receipt_sha256) throw failure("TASK_CONTEXT_CONFLICT");
     if (context.regional) {
       // Callback is an async boundary: quote/config/inputs and the physical authorization snapshot must be unchanged.
       const refreshed = loadContext(context.root), currentReceipt = regionalReceiptForExecute(context,instant);
@@ -2293,8 +2505,8 @@ async function execute(context, fetchImpl, key, now, taskBridge) {
     writeState(context.root, { ...saved, state: "SUBMISSION_STATUS_UNKNOWN" });
     return output({ state: "SUBMISSION_STATUS_UNKNOWN", estimated_cost_usd: receipt.estimated_cost_usd, block_reason: "SUBMIT_OUTCOME_UNKNOWN" });
   }
-  if (response.status >= 400 && response.status <= 499) {
-    const rejected = writeState(context.root, { ...saved, state: "REMOTE_REJECTED" });
+  if (Number.isInteger(response.status) && response.status >= 400 && response.status <= 499) {
+    const rejected = writeState(context.root, { ...saved, state: "REMOTE_REJECTED", submit_http_status: response.status });
     try { await response.body?.cancel(); } catch {}
     return stateOutput(rejected, { block_reason: "REMOTE_REJECTED" });
   }

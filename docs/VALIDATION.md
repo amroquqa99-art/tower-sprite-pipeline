@@ -1,111 +1,57 @@
 # Publication validation
 
-Date: **26 October 2026** (America/Montevideo). Scope: the isolated source snapshot described in [PUBLICATION.md](PUBLICATION.md). This is a local publication check, not an independent audit or a live animation benchmark.
-
-## Results
+The 30 November 2026 publication was exercised on Windows. The gallery and planner run locally. No FAL request or recharge was made for these checks.
 
 | Check | Result |
 | --- | --- |
-| Selected Python suite, 22 modules | 556 discovered: **533 passed, 23 skipped, 0 failures/errors** |
-| Two Node transport suites | 150 tests: **149 passed, 1 skipped, 0 failed** |
-| Python syntax | 63 script files parsed successfully |
-| Node syntax | Seven JavaScript module files passed `node --check` |
-| Fresh Python environment | Created a separate venv and installed Pillow 12.3.0 from PyPI |
-| Fresh-environment smoke check | CLI help succeeded; 20 generic-contract tests passed |
-| Clean Git clone | All 87 source inventory hashes matched; Python parsing, CLI help, and the same 20-test smoke check passed |
-| Scoped publication scan | No matches for checked credential formats, long literal secret assignments, or private user-directory paths |
+| Selected Python regression suite, 33 modules | 749 tests, 723 passed, 26 skipped, zero failures or errors |
+| Two Node transport suites | 162 tests, 161 passed, one skipped, zero failures |
+| Gallery | Four approved native GIFs matched the selected deliveries. All 32 native sheet cells matched the individual lossless PNGs. Rebuilt game previews preserved the sampled RGBA pixels, transparency, per-frame durations and loop settings. |
+| CLI planning | A qualified lateral run, a standalone attack, a rear walk, a three-quarter view, a walk–turn–attack chain and an explicit 6 × 80 ms override were exercised. A frontal run returned `NEEDS_INPUT`. |
+| Local GIF import | An independently authored fixture exercised `ingest`, `prepare` and `render`. The eight imported frames preserved the original 920 ms timeline. Four selected frames exported at 100 ms each and remained pending visual review. |
+| Package | Source and gallery hashes, relative documentation links, Python and Node syntax, skill frontmatter, gallery rebuild and a 56-test Python smoke suite were checked against a clean Git tree. |
 
-The 20-test smoke check repeats a subset of the larger Python run; it is not added to a unique-test total. The full Python run took about 607 seconds of test-runner time; the Node run took about 25 seconds. Timing is machine-specific.
+The 56 smoke tests overlap the 749 selected tests. The Node suites use simulated transports. The publication harness kept provider credentials out of the test environments and used an outbound network guard. PyYAML was installed separately for the skill frontmatter validator.
 
-Test processes used a local outbound-fetch/socket guard and no inherited provider credentials. Network-backed providers were replaced by test fixtures. No paid FAL generation was executed for publication. Dependency installation separately downloaded Pillow from PyPI.
+## Reproduce the gallery and smoke tests
 
-## Environment
+Use Python 3.12 and the pinned Pillow version from [INSTALL.md](INSTALL.md). The following commands assume a shell at the repository root with that environment active. In PowerShell set the module path first.
 
-- Windows.
-- Python 3.12.14.
-- Pillow 12.3.0.
-- Node.js 24.19.0.
-- External FFmpeg 7.1 for the selected video tests.
+```powershell
+$env:PYTHONPATH = (Resolve-Path scripts).Path
+python -B examples/build.py --check
+python -B -m unittest test_generic_sprite_contract test_view_profiles test_sprite_sequence
+python -B scripts/generic_sprite_workflow.py plan --request "correr de manera salvaje hacia la derecha" --frames 6 --frame-ms 80
+node --test scripts/test_fal_sheet_transport.mjs scripts/test_fal_sheet_task_transport.mjs
+```
 
-The main test run used the available Python runtime. Dependency installation and the short smoke check were also reproduced in a new venv. That is not a claim that every test ran in a newly installed operating system.
+The gallery check reopens the actual files. To extract the PNGs and regenerate the GIF previews, use `python -B examples/build.py --output rebuilt-gallery` with new output directories. [Inputs and expected results](../examples/README.md)
 
 ## Reproduce the selected Python suite
 
-From the repository root, use the Python environment created in [INSTALL.md](INSTALL.md). Point FFmpeg and Node variables to actual local executables when they are not discoverable.
+The larger run used Python 3.12.14 from the Codex primary Windows runtime, its bundled Pillow 13.0.0, Node 24.22.1 and FFmpeg 7.1. The separate local gallery and 56-test smoke checks also passed in a venv with the repository's Pillow 12.3.0 pin. The experimental Seedream raster tests bind to the primary interpreter and decoder. Set `$pythonExe` to that interpreter to reproduce the full selection. Set `TOWER_SPRITE_FFMPEG_EXE`, `TOWER_SPRITE_NODE_EXE` and `TOWER_SPRITE_NODE` to the actual local executables when needed.
 
 ```powershell
-$env:PYTHONDONTWRITEBYTECODE = '1'
-$env:PYTHONUTF8 = '1'
 $env:PYTHONPATH = (Resolve-Path scripts).Path
+$env:TOWER_SPRITE_PYTHON = $pythonExe
 $modules = @(
-    'test_generic_sprite_contract',
-    'test_generic_sprite_images',
-    'test_sheet_images',
-    'test_sheet_gif',
-    'test_sprite_alignment',
-    'test_sprite_alignment_workflow',
-    'test_native_alignment',
-    'test_native_components',
-    'test_native_geometry',
-    'test_native_motion',
-    'test_native_arm_motion',
-    'test_native_articulation',
-    'test_native_exports',
-    'test_native_sheet_images',
-    'test_native_articulated_review',
-    'test_sheet_review',
-    'test_sheet_workflow',
-    'test_sheet_task_workflow',
-    'test_sprite_task_ledger',
-    'test_sprite_task_bridge',
-    'test_sheet_video',
-    'test_endpoint_cycle_contract'
+    'test_action_video_workflow', 'test_directional_workflow', 'test_endpoint_cycle_contract',
+    'test_generic_sprite_contract', 'test_generic_sprite_images', 'test_local_animation_import',
+    'test_local_rigid_edit_review', 'test_managed_quote_markdown', 'test_native_alignment',
+    'test_native_arm_motion', 'test_native_articulated_review', 'test_native_articulation',
+    'test_native_components', 'test_native_exports', 'test_native_geometry',
+    'test_native_motion', 'test_native_sheet_images', 'test_opaque_sheet_review',
+    'test_sheet_gif', 'test_sheet_images', 'test_sheet_review',
+    'test_sheet_task_workflow', 'test_sheet_video', 'test_sheet_workflow',
+    'test_sprite_action_profiles', 'test_sprite_alignment', 'test_sprite_alignment_workflow',
+    'test_sprite_sequence', 'test_sprite_task_bridge', 'test_sprite_task_ledger',
+    'test_sprite_view_ledger', 'test_video_grounding', 'test_view_profiles'
 )
 & $pythonExe -B -m unittest -v @modules
 ```
 
-Optional runtime variables are `TOWER_SPRITE_FFMPEG_EXE`, `TOWER_SPRITE_NODE_EXE`, and `TOWER_SPRITE_NODE`. Set them to your actual executable paths; none is a credential.
+## Coverage boundaries
 
-The publication-specific network guard was kept outside the distributed skill. The tests themselves use fake provider transports; when adding or modifying a test, keep real credentials absent and avoid replacing fixture calls with live calls.
+The 26 Python skips cover 21 cases that need archived provider schemas or a recorded response, two private wolf scale-drift fixtures, two Windows symlink cases and one private historical ledger replay. The Node skip needs a recorded provider response. Optional fixture variables used by those tests include `TOWER_SPRITE_ENDPOINT_SCHEMA_DIR`, `TOWER_SPRITE_NO_MEDIA_FIXTURE`, `TOWER_SPRITE_WOLF_SCALE_FIXTURE` and `TOWER_SPRITE_PRIVATE_HISTORY_DIR`.
 
-## Reproduce Node and the short Python smoke check
-
-```powershell
-node --test scripts/test_fal_sheet_transport.mjs scripts/test_fal_sheet_task_transport.mjs
-& $pythonExe -B -m unittest discover -s scripts -p test_generic_sprite_contract.py
-& $pythonExe -B scripts/generic_sprite_workflow.py --help
-```
-
-## Skipped checks
-
-The 23 Python skips comprise:
-
-- 18 endpoint tests requiring reviewed external provider-schema/response evidence not distributed here.
-- Two tests requiring the private wolf diagnostic artwork.
-- One historical-ledger replay requiring private run history.
-- Two symlink cases for which the Windows test account lacked the required privilege.
-
-The one Node skip requires a private recorded provider response.
-
-Where applicable, the optional fixtures can be supplied through:
-
-| Variable | Expected input |
-| --- | --- |
-| `TOWER_SPRITE_ENDPOINT_SCHEMA_DIR` | Directory containing the reviewed endpoint schemas expected by the tests |
-| `TOWER_SPRITE_NO_MEDIA_FIXTURE` | Exact recorded response expected by the relevant assertions |
-| `TOWER_SPRITE_PRIVATE_HISTORY_DIR` | Original historical task fixture directory |
-| `TOWER_SPRITE_WOLF_SCALE_FIXTURE` | Original scale-drift diagnostic PNG |
-
-These tests are tied to specific evidence. An arbitrary file with the same name is not a substitute. Do not upload private fixtures merely to make a skip disappear.
-
-## Not verified by this publication
-
-- The entire historical test collection. Some legacy modules require external source art at import time.
-- A successful new paid generation.
-- Artistic quality for all characters or actions.
-- A newly installed Codex application's skill discovery and end-to-end interaction.
-- Linux/macOS, Unity, Godot, or Android integration.
-- Independent security review.
-- A successful final golem run.
-
-For manual acceptance, load the skill in a separate installation, use your own licensed PNG with an explicit provider budget, and inspect every frame and the full playback. Record that separately from the offline test results.
+Unrestricted discovery in the ordinary venv also reaches older transport, reconstruction and evidence-replay tests. A diagnostic run reproduced requirements for the pinned decoder, an explicit `TOWER_SPRITE_PYTHON_EXE`, an external legacy run manifest and the original ogre master. That run did not pass. The figures above refer to the specified public selection. A fresh paid provider generation, Linux/macOS, fresh Codex UI discovery and game-engine integration remain unverified for this release.

@@ -16,6 +16,65 @@ Pass the returned path to new v3 `generate --task-manifest <actual-task.json>`, 
 
 If the human task already has costs or failed attempts outside this ledger, preserve and reconcile that history before any new managed spend. `import_reservations` alone records money; it does not import strategy attempts or reviews. Do not use an economically loaded but historically empty task to retry an exhausted mechanism. Use the sealed history migration below; it is not automatic and never replaces an existing shared ledger.
 
+## Increasing the same task's budget
+
+The actual Python API is `increase_budget(task_manifest, authorization)`. Call it
+only after the caller has verified a **new explicit human authorization** for
+this exact task and total/delta, with the existing scope preserved. It does not
+request consent or authenticate a person. An `evidence_ref`, ID or hash alone
+does not prove approval. Synthetic test evidence is never real authorization.
+Do not change `task.json`, its initial seal, `task_ref`, targets, allowed
+operations or budget basis, and do not replace the task to increase a cap.
+
+The additional authorization has exactly these fields, with no optional or
+unknown fields:
+
+| Field | Contract |
+|---|---|
+| `schema` | Exactly `sprite_budget_increase_v1`. |
+| `increase_id` | Stable nonempty text, at most 4096 characters; reuse for the same decision. |
+| `task_id` | The existing task's ID. |
+| `authorization_sha256` | The existing **initial** lowercase SHA-256 seal. |
+| `expected_cap_usd` | Exact nonnegative decimal representing the effective cap on which consent was based. |
+| `cap_usd` | Exact new absolute total, strictly greater than `expected_cap_usd`. |
+| `evidence_ref` | Nonempty reference to the new human authorization, at most 4096 characters. |
+
+Use exact decimal strings, integers or `Decimal`, never float/bool or nonfinite
+values. Existing money bounds apply: at most 256 input/canonical characters and
+an exponent magnitude of at most 100. Both amounts are normalized without
+context rounding. The delta is derived, not another editable field. The API
+returns the normalized authorization and appends one `increase_budget` event
+with payload `{"authorization": <normalized authorization>}` under the existing
+lock. It creates no provider request or additional attempt.
+
+`inspect_task()['cap_usd']` is the effective total: the maximum exact Decimal of
+the initial cap and the validated monotonic increases, independent of map/ID
+ordering. `inspect_task()['authorization']['cap_usd']` remains the initial cap.
+Only increased tasks expose `budget_increases`, a map indexed by `increase_id`;
+legacy tasks retain their previous inspection shape. Available estimate is the
+effective cap minus retained exposure. UNKNOWN and failed costs remain retained;
+reviews, historical closures and exhausted strategies remain unchanged. Existing
+runs retain their sealed local `max_cost_usd`; a task increase does not raise it.
+
+An identical normalized retry returns the original authorization without another
+event, even after later increases. A reused ID with different normalized content
+fails with `TASK_BUDGET_INCREASE_CONFLICT`. A new ID with an obsolete expected
+cap fails with `TASK_BUDGET_CAP_STALE`; inspect again and obtain an applicable
+human decision, rather than silently editing/retrying the old authorization.
+Task/seal mismatch gives `TASK_BUDGET_AUTHORIZATION_MISMATCH`; invalid schema,
+equal/decreasing totals or invalid money give `TASK_SCHEMA_INVALID`. Pending
+sealed history gives `TASK_HISTORY_REQUIRED`: complete the unchanged import
+first; an increase cannot repair an import that exceeds the initial cap.
+
+Replay validates each transition at its original position. A later increase
+cannot legalize an earlier overdraw. A durable increase with an old head counts
+immediately in read-only inspection; the next successful mutation recovers the
+head, and retrying the same authorization does not duplicate the event. Older
+readers reject the new event and cannot read an increased task: update consumers
+before the first real increase; never remove events to downgrade. Local hashes
+are not signatures and do not establish human authorship or prevent every
+coherent whole-journal/head rewrite or complete rollback.
+
 ## Migrating an existing task with external history
 
 Only when the human task has no existing shared ledger, prepare its complete finite history and the unchanged effective authorization before creating that ledger. Preserve the original cap, retained exposure, uncertain charges, actual attempts, source ancestry, reviews and unknown costs. The caller verifies physical evidence and the scope/cutoff of its inventory. A new directory, prompt or runtime version is not permission to omit earlier failures.

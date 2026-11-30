@@ -9,13 +9,15 @@ assignees: ""
 ## Expected behavior
 
 ## Observed behavior
-For animation defects, identify the affected frames and the specific anatomy, scale, attachment, motion, alpha, or loop problem.
+
+Identify the first affected frame or transition. For a visual defect, describe the body landmark, gripping hand, support, change in rendering style, or loss of impact you can see at game size.
 
 ## Reproduction
 - Commit/version:
 - Operating system and Python/Node/FFmpeg versions:
 - Action, orientation, frame count and timing:
-- Workflow/route:
+- First affected stage (guide, raw video, opaque sheet, cleanup or decoded GIF):
+- Workflow and route:
 - Minimal reproduction steps:
 
 ## Evidence

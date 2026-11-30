@@ -167,7 +167,13 @@ def view(parent):
             'consistency':a['consistency'],'authorization_scope_sha256':parent['scope_sha256']}
 
 def request(parent):
-    return {**parent['request'],**({'pixel_art':True} if is_native(parent) else {})}
+    result = dict(parent['request'])
+    if is_native(parent):
+        result['pixel_art'] = True
+    elif parent.get('attempts') and parent['attempts'][-1].get('sheet_followup'):
+        # Alignment moves pixels horizontally; the same obscured cells still need a final finding.
+        result['sheet_followup'] = parent['attempts'][-1]['sheet_followup']
+    return result
 
 def _hash(payload):return hashlib.sha256(payload).hexdigest()
 

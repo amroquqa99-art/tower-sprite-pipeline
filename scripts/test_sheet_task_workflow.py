@@ -97,11 +97,29 @@ process.stdout.write(JSON.stringify(result));
 '''
 
 
+WALK_SUBJECT = dict(anatomy="biped", equipment="No held equipment; both hands are visible.",
+                    scale_anchors=["head width", "torso width"])
+
+
+def walk_observations(result, decision="pass"):
+    context = result["raw_review"]
+    checks = {name: dict(status="pass", frames=[24, 36],
+                         notes="The same marked segment is visible in both fixture frames.")
+              for name in context["checks"]}
+    phases = dict(zip(context["phases"], [24, 30, 36, 42]))
+    if decision == "reject":
+        checks = {"alternating_support": dict(status="fail", frames=[24, 36],
+                  notes="The near limb stays forward throughout both proposed contacts.")}
+        phases = {}
+    return dict(target_sha256=context["target_sha256"], decision=decision, phases=phases, checks=checks,
+                anchors={name:"Compared at the same view in both contacts." for name in WALK_SUBJECT["scale_anchors"]})
+
+
 class ManagedWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix='sprite-managed-')
         self.addCleanup(self.temp.cleanup)
-        self.root=Path(self.temp.name); self.source=self.root/'original.png';sheet(self.source,count=2)
+        self.root=Path(self.temp.name); self.source=self.root/'original.png';sheet(self.source,count=1)
         self.primary=self.root/'primary.png';self.clean=self.root/'clean.png';sheet(self.primary);sheet(self.clean)
         self.log=self.root/'network.jsonl';self.scene_path=self.root/'network-fixture.json'
         self.scene=dict(log=str(self.log),primary=str(self.primary),clean=str(self.clean),cleanup_price='0.02',pending=False,key=True)
@@ -121,6 +139,31 @@ class ManagedWorkflowTests(unittest.TestCase):
     def state(self):return ledger.inspect_task(self.task['task_manifest'])
     def calls(self):return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
     def posts(self):return [c for c in self.calls() if c['method']=='POST']
+
+    def review_sheet(self, pending, decision='pass'):
+        view = pending['raw_review']
+        frames = list(range(1, view['frame_count'] + 1))
+        checks = {name: dict(status='pass', frames=frames, notes='Compared the ordered fixture cells at game cadence.')
+                  for name in view['checks']}
+        report = dict(target_sha256=view['target_sha256'], decision=decision, checks=checks)
+        if decision == 'reject':
+            report['checks'] = {'stable_scale': dict(status='fail', frames=[7, 8],
+                                  notes='The body increases in the final cell at identical camera scale.')}
+        if decision == 'needs_cleanup':
+            checks['identity_equipment'] = dict(status='obscured', frames=frames, obscured_frames=[4],
+                notes='The painted checkerboard crosses the outline of the forepaw in cell four.')
+            report['cleanup_reason'] = 'Separating the checker from the forepaw reveals its exterior contour in cell four.'
+        path = self.root / 'raw-sheet-observations.json'
+        path.write_bytes(encoded(report))
+        return workflow.review_raw(pending['run_manifest'], path)
+
+    def finish_video(self, result, transport):
+        self.assertEqual(result['state'], 'RAW_REVIEW_REQUIRED', result)
+        observation=self.root/'raw-walk-observation.json'
+        observation.write_bytes(encoded(walk_observations(result)))
+        accepted=workflow.review_raw(result['run_manifest'],observation)
+        self.assertEqual(accepted['state'],'RAW_APPROVED',accepted)
+        return workflow.resume(result['run_manifest'],transport=transport,poll_seconds=0)
 
     def test_public_requires_context_without_creating_scope_or_pricing(self):
         result=self.generate(task_manifest=None)
@@ -167,6 +210,9 @@ class ManagedWorkflowTests(unittest.TestCase):
         actual=ledger.check_history_context
         with patch.object(ledger,'check_history_context',wraps=actual) as guarded:
             result=self.generate()
+            self.assertEqual(result['state'], 'RAW_REVIEW_REQUIRED', result)
+            self.assertEqual(self.review_sheet(result)['state'], 'RAW_APPROVED')
+            result=workflow.resume(result['run_manifest'], transport=self.transport, poll_seconds=0)
         self.assertEqual(result['state'],workflow.READY,result);self.assertEqual(len(self.posts()),2)
         calls=[call.args for call in guarded.call_args_list]
         self.assertTrue(any(len(args)==3 and args[2] and args[2]['route']=='sheet' for args in calls))
@@ -197,7 +243,8 @@ class ManagedWorkflowTests(unittest.TestCase):
             response=self.video_transport(command,job)
             if command=='execute' and job.name=='primary':self.scene['pending']=True
             return response
-        result=workflow.generate(self.options|{'strategy':'video','ffmpeg_exe':str(FFMPEG)},transport=pending_cleanup)
+        result=workflow.generate(self.options|{'strategy':'video','ffmpeg_exe':str(FFMPEG),'subject':WALK_SUBJECT},transport=pending_cleanup)
+        result=self.finish_video(result,pending_cleanup)
         self.assertEqual(result['state'],'PENDING',result);manifest=self.read(result)
         self.assertTrue(manifest['attempts'][0]['jobs']['cleanup']['request_id'])
         before=len(self.calls());self.scene['pending']=False
@@ -232,12 +279,156 @@ class ManagedWorkflowTests(unittest.TestCase):
 
     def test_opaque_primary_materializes_same_cleanup_operation(self):
         sheet(self.primary,rgb=True)
-        result=self.generate();self.assertEqual(result['state'],workflow.READY,result)
+        pending = self.generate()
+        self.assertEqual(pending['state'], 'RAW_REVIEW_REQUIRED', pending)
+        self.assertEqual(len(self.posts()), 1)
+        manifest = pending['run_manifest']
+        self.assertEqual(workflow.resume(manifest, transport=self.transport)['state'], 'RAW_REVIEW_REQUIRED')
+        reopened = self.generate()
+        self.assertEqual(reopened['run_manifest'], manifest)
+        changed = self.generate(description='Another realization of the same action.')
+        self.assertEqual(changed['run_manifest'], manifest)
+        self.assertEqual(changed['block_reason'], 'EXISTING_SHEET_REVIEW_PENDING')
+        self.assertEqual(changed['pending_state'], 'RAW_REVIEW_REQUIRED')
+        self.assertEqual(len(self.posts()), 1)
+        self.assertNotIn('cleanup', self.read(pending)['attempts'][0]['jobs'])
+        self.assertEqual(self.review_sheet(pending)['state'], 'RAW_APPROVED')
+        result = workflow.resume(manifest, transport=self.transport, poll_seconds=0)
+        self.assertEqual(result['state'],workflow.READY,result)
         attempt=self.read(result)['attempts'][0];state=self.state();cleanup=state['operations'][attempt['attempt_id']+':cleanup']
         self.assertEqual(cleanup['outcomes'][-1]['status'],'completed');self.assertEqual(len(self.posts()),2)
         provenance=json.loads((Path(attempt['jobs']['cleanup']['path'])/'source-provenance.json').read_text())
         self.assertEqual(provenance['kind'],'primary_raw_png');self.assertEqual(provenance['evidence']['parent_request_id'],attempt['jobs']['primary']['request_id'])
+        self.assertEqual(provenance['evidence']['raw_review_sha256'], attempt['raw_review_sha256'])
         self.assertEqual(state['reserved_total_usd'],'0.14');self.assertIn('deferred_config',cleanup['reservation'])
+
+    def test_rgb_png_with_a_real_transparent_color_skips_paid_cleanup(self):
+        sheet(self.primary, rgb=True)
+        with Image.open(self.primary) as original:
+            rgb = original.copy()
+        rgb.save(self.primary, transparency=(110, 110, 110))
+        result = self.generate()
+        self.assertEqual(result['state'], workflow.READY, result)
+        attempt = self.read(result)['attempts'][0]
+        self.assertNotIn('sheet_preview', attempt)
+        self.assertNotIn('cleanup', attempt['jobs'])
+        self.assertEqual(len(self.posts()), 1)
+        self.assertEqual(self.state()['operations'][attempt['attempt_id'] + ':cleanup']['status'], 'released')
+
+    def test_changed_sheet_prompt_reopens_known_pending_primary_before_review(self):
+        self.scene['pending'] = True
+        pending = self.generate()
+        self.assertEqual(pending['state'], 'PENDING', pending)
+        second = self.generate(description='Keep the paws clear in the same walk.')
+        self.assertEqual(second['run_manifest'], pending['run_manifest'])
+        self.assertEqual(second['block_reason'], 'EXISTING_SHEET_ATTEMPT_PENDING')
+        self.assertEqual(len(self.posts()), 1)
+        self.scene['pending'] = False
+        ready = workflow.resume(pending['run_manifest'], transport=self.transport, poll_seconds=0)
+        self.assertEqual(ready['state'], workflow.READY, ready)
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_opaque_rejection_releases_unsubmitted_cleanup_and_remains_offline(self):
+        sheet(self.primary, rgb=True)
+        pending = self.generate()
+        self.assertEqual(pending['state'], 'RAW_REVIEW_REQUIRED', pending)
+        self.assertEqual(workflow.select_frames(pending['run_manifest'], [0, 1])['block_reason'],
+                         'FRAME_SELECTION_REQUIRES_VIDEO')
+        rejected = self.review_sheet(pending, 'reject')
+        self.assertEqual(rejected['state'], 'RAW_REJECTED', rejected)
+        self.assertFalse(rejected['delivery_allowed'])
+        self.assertEqual(rejected['effective_defects'], ['raw_sheet:stable_scale'])
+        self.assertEqual(workflow.resume(pending['run_manifest'], transport=lambda *_: self.fail('must remain offline'))['state'],
+                         'RAW_REJECTED')
+        operation = next(v for k,v in self.state()['operations'].items() if k.endswith(':cleanup'))
+        self.assertEqual(operation['status'], 'released')
+        self.assertFalse(operation['submission_started'])
+        self.assertEqual(len(self.posts()), 1)
+        retry = workflow.revise(pending['run_manifest'], 'Try a different support sequence', transport=self.transport)
+        self.assertEqual(retry['block_reason'], 'TASK_CORRECTION_REQUIRED')
+
+    def test_sheet_correction_followed_by_bad_cleanup_uses_the_current_technical_evidence(self):
+        sheet(self.primary, rgb=True)
+        initial = self.generate(max_generation_attempts=3)
+        rejected = self.review_sheet(initial, 'reject')
+        correction = dict(defect='raw_sheet:stable_scale', plan='Preserve torso scale at both contacts.',
+                          evidence=rejected['raw_review']['review_evidence'])
+        second = workflow.revise(initial['run_manifest'], correction['plan'], correction=correction,
+                                 transport=self.transport, poll_seconds=0)
+        self.assertEqual(second['state'], 'RAW_REVIEW_REQUIRED', second)
+        self.assertEqual(self.review_sheet(second)['state'], 'RAW_APPROVED')
+        sheet(self.clean, duplicate=True)
+        third = workflow.resume(initial['run_manifest'], transport=self.transport, poll_seconds=0)
+        self.assertEqual(third['state'], 'RAW_REVIEW_REQUIRED', third)
+        attempts = self.read(third)['attempts']
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(attempts[2]['correction']['defect'], 'technical_sheet:DUPLICATE_FRAME')
+        evidence = attempts[2]['correction']['evidence']
+        stored = next(a for a in self.state()['attempts'].values() if a['attempt_id']==attempts[1]['attempt_id'])
+        self.assertEqual(stored['review']['evidence'], evidence)
+        self.assertEqual(len(self.posts()), 4)
+
+    def test_sheet_terminal_assembly_failure_resumes_offline(self):
+        sheet(self.primary, rgb=True)
+        sheet(self.clean, duplicate=True)
+        pending = self.generate(max_generation_attempts=1)
+        self.assertEqual(self.review_sheet(pending)['state'], 'RAW_APPROVED')
+        failed = workflow.resume(pending['run_manifest'], transport=self.transport, poll_seconds=0)
+        self.assertEqual(failed['state'], 'TECHNICAL_REJECTED', failed)
+        resumed = workflow.resume(pending['run_manifest'], transport=lambda *_: self.fail('terminal sheet must remain offline'))
+        self.assertEqual(resumed['state'], 'TECHNICAL_REJECTED', resumed)
+        self.assertEqual(resumed['block_reason'], 'DUPLICATE_FRAME')
+        self.assertEqual(len(self.posts()), 2)
+
+    def test_background_obscured_cells_require_specific_review_on_aligned_delivery(self):
+        from test_sprite_alignment_workflow import aligned, body_review
+        sheet(self.primary, rgb=True)
+        pending = self.generate()
+        self.assertEqual(pending['state'], 'RAW_REVIEW_REQUIRED', pending)
+        conditional = self.review_sheet(pending, 'needs_cleanup')
+        self.assertEqual(conditional['state'], 'RAW_CLEANUP_NEEDED', conditional)
+        self.assertFalse(conditional['delivery_allowed'])
+        result = workflow.resume(pending['run_manifest'], transport=self.transport, poll_seconds=0)
+        self.assertEqual(result['state'], workflow.READY, result)
+        self.assertEqual(result['sheet_followup']['identity_equipment']['frames'], [4])
+        child = aligned(result, self.root)
+        report = self.report(child, None)
+        report['body_alignment'] = body_review(child)
+        path = self.root / 'final-observations.json'
+        path.write_bytes(encoded(report))
+        missing = workflow.record_visual_review(child['run_manifest'], path)
+        self.assertEqual(missing['block_reason'], 'SHEET_CLEANUP_RECHECK_REQUIRED', missing)
+        report['sheet_recheck'] = {'identity_equipment': {'status':'pass', 'frames':[3],
+            'notes':'The cleaned forepaw in cell four has a continuous exterior contour in the decoded GIF.'}}
+        path.write_bytes(encoded(report))
+        wrong = workflow.record_visual_review(child['run_manifest'], path)
+        self.assertEqual(wrong['block_reason'], 'SHEET_CLEANUP_RECHECK_REQUIRED')
+        entry = report['sheet_recheck']['identity_equipment']
+        entry['frames'] = [5, 4]
+        fresh_note = entry['notes']
+        for status, note in [('fail', fresh_note), ('obscured', fresh_note),
+                             ('pass', child['sheet_followup']['identity_equipment']['notes'].upper())]:
+            entry.update(status=status, notes=note)
+            path.write_bytes(encoded(report))
+            repeated = workflow.record_visual_review(child['run_manifest'], path)
+            self.assertEqual(repeated['block_reason'], 'SHEET_CLEANUP_RECHECK_REQUIRED')
+            self.assertFalse(repeated['delivery_allowed'])
+        entry.update(status='pass', notes=fresh_note)
+        path.write_bytes(encoded(report))
+        self.assertTrue(workflow.record_visual_review(child['run_manifest'], path)['delivery_allowed'])
+        self.assertEqual(len(self.posts()), 2)
+
+    def test_sheet_manifest_cannot_claim_approval_without_receipt(self):
+        sheet(self.primary, rgb=True)
+        pending = self.generate()
+        self.assertEqual(pending['state'], 'RAW_REVIEW_REQUIRED', pending)
+        manifest = self.read(pending)
+        manifest['state'] = 'RAW_APPROVED'
+        Path(pending['run_manifest']).write_bytes(encoded(manifest))
+        result = workflow.inspect(pending['run_manifest'])
+        self.assertEqual(result['state'], 'BLOCKED', result)
+        self.assertEqual(result['block_reason'], 'RAW_APPROVAL_REQUIRED')
+        self.assertEqual(len(self.posts()), 1)
 
     def test_missing_key_creates_real_bound_run_without_marker(self):
         self.scene['key']=False;result=self.generate()
@@ -276,6 +467,9 @@ class ManagedWorkflowTests(unittest.TestCase):
             if command=='execute' and job.name=='primary':self.scene['cleanup_price']='0.9'
             return result
         result=workflow.generate(self.options|{'max_cost_usd':.2},transport=price_jump)
+        self.assertEqual(result['state'], 'RAW_REVIEW_REQUIRED', result)
+        self.assertEqual(self.review_sheet(result)['state'], 'RAW_APPROVED')
+        result=workflow.resume(result['run_manifest'],transport=price_jump,poll_seconds=0)
         self.assertEqual(result['block_reason'],'COST_CAP_EXCEEDED',result);self.assertEqual(len(self.posts()),1)
         self.assertEqual(result['spent_estimate_usd'],.14)
         a=self.read(result)['attempts'][0];op=self.state()['operations'][a['attempt_id']+':cleanup'];binding=op['execution_binding']
@@ -397,7 +591,8 @@ class ManagedWorkflowTests(unittest.TestCase):
         from test_sheet_video import VideoTests,FFMPEG
         fixture=VideoTests();fixture.setUp();self.addCleanup(fixture.tearDown)
         self.scene['video']=str(fixture.video())
-        result=workflow.generate(self.options|{'strategy':'video','ffmpeg_exe':str(FFMPEG)},transport=self.video_transport)
+        result=workflow.generate(self.options|{'strategy':'video','ffmpeg_exe':str(FFMPEG),'subject':WALK_SUBJECT},transport=self.video_transport)
+        result=self.finish_video(result,self.video_transport)
         self.assertEqual(result['state'],workflow.READY,result);attempt=self.read(result)['attempts'][0]
         for role,kind in [('primary','prepared_source_v1'),('cleanup','video_sample_grid_v1')]:
             record=json.loads((Path(attempt['jobs'][role]['path'])/'source-provenance.json').read_text());self.assertEqual(record['kind'],kind)
@@ -412,28 +607,36 @@ class ManagedWorkflowTests(unittest.TestCase):
 
     def test_prepared_pixels_cannot_be_replaced_by_mutable_metadata(self):
         from test_sheet_video import FFMPEG
-        state=self.state();self.task=ledger.create_task(self.root/'larger-test-cap',state['authorization']|{'cap_usd':'2'},list(state['targets'].values()))
-        self.options['task_manifest']=self.task['task_manifest']
+        state=self.state()
         self.scene['pending']=True
         for pixel_art in ('true','false'):
             with self.subTest(pixel_art=pixel_art):
-                result=self.generate(strategy='video',ffmpeg_exe=str(FFMPEG),pixel_art=pixel_art)
+                self.task=ledger.create_task(self.root/('independent-mode-'+pixel_art),state['authorization'],
+                                             list(state['targets'].values()))
+                self.options['task_manifest']=self.task['task_manifest']
+                result=self.generate(strategy='video',ffmpeg_exe=str(FFMPEG),pixel_art=pixel_art,subject=WALK_SUBJECT)
                 self.assertEqual(result['state'],'PENDING',result);manifest=self.read(result);prepared=manifest['attempts'][0]['prepared'];path=Path(prepared['path'])
                 with Image.open(path) as image:altered=image.copy()
                 altered.putpixel((0,0),(1,2,3));altered.save(path);prepared['sha256']=sha_file(path);Path(result['run_manifest']).write_bytes(encoded(manifest))
                 before=len(self.calls());blocked=workflow.resume(result['run_manifest'],transport=self.transport,poll_seconds=0)
                 self.assertEqual(blocked['state'],'BLOCKED',blocked);self.assertEqual(len(self.calls()),before)
 
-    def test_cycle_heuristic_is_persisted_as_technical_not_visual_failure(self):
+    def test_flat_proposal_keeps_raw_for_review_before_releasing_cleanup(self):
         from test_sheet_video import VideoTests,FFMPEG
         fixture=VideoTests();fixture.setUp();self.addCleanup(fixture.tearDown);self.scene['video']=str(fixture.video(flat=True))
-        options=self.options|{'strategy':'video','ffmpeg_exe':str(FFMPEG)}
+        options=self.options|{'strategy':'video','ffmpeg_exe':str(FFMPEG),'subject':WALK_SUBJECT}
         result=workflow.generate(options,transport=self.video_transport)
-        self.assertEqual(result['state'],'TECHNICAL_REJECTED',result);attempt=next(iter(self.state()['attempts'].values()))
-        self.assertEqual(attempt['review']['defects'],['technical_cycle:CYCLE_UNRELIABLE_ZERO_MOTION'])
+        self.assertEqual(result['state'],'RAW_REVIEW_REQUIRED',result)
+        self.assertEqual(result['raw_review']['proposal_issue'],'CYCLE_UNRELIABLE_ZERO_MOTION')
+        self.assertNotIn('review',next(iter(self.state()['attempts'].values())))
+        observation=self.root/'flat-observation.json'
+        observation.write_bytes(encoded(walk_observations(result,'reject')))
+        result=workflow.review_raw(result['run_manifest'],observation)
+        self.assertEqual(result['state'],'RAW_REJECTED',result)
+        self.assertEqual(next(iter(self.state()['attempts'].values()))['review']['defects'],['raw_motion:alternating_support'])
         self.assertEqual(len(self.posts()),1);self.assertEqual(self.state()['reserved_total_usd'],'0.6')
         before=len(self.calls());again=workflow.resume(result['run_manifest'],transport=self.video_transport,poll_seconds=0)
-        self.assertEqual(again['state'],'TECHNICAL_REJECTED',again);self.assertEqual(len(self.calls()),before)
+        self.assertEqual(again['state'],'RAW_REJECTED',again);self.assertEqual(len(self.calls()),before)
         blocked=workflow.revise(result['run_manifest'],'show alternating contacts',transport=self.video_transport,poll_seconds=0)
         self.assertEqual(blocked['block_reason'],'TASK_CORRECTION_REQUIRED',blocked)
 
