@@ -4,6 +4,12 @@ Turn one isolated character PNG and a short action request into sprite frames, a
 
 [Español](README.es.md) · [Installation](docs/INSTALL.md) · [Examples](examples/README.md) · [Coverage](docs/STATUS.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
 
+## Help improve the animations
+
+Animate sprites, make games or write Python? Play one clip and tell us which frames you would compare to check the weight of a step, a weapon grip or the impact of a bite. Ideas in English and Spanish are welcome. [Watch the GIFs](#reviewed-animations) · [Share an idea](https://github.com/brayan-carlo/tower-sprite-pipeline/discussions/3)
+
+To contribute code or try an installation, pick an open task you can reproduce without FAL. [Open tasks](https://github.com/brayan-carlo/tower-sprite-pipeline/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22help%20wanted%22) · [How to submit a change](CONTRIBUTING.md)
+
 ## Try it with a character
 
 Attach your PNG in Codex and describe the action and view. Here are three requests you can try.

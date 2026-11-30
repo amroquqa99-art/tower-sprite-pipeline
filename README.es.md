@@ -4,6 +4,12 @@ Convierte un PNG de personaje y un pedido breve en cuadros individuales, una hoj
 
 [English](README.md) · [Instalación](docs/INSTALL.md) · [Ejemplos](examples/README.md) · [Cobertura](docs/STATUS.md) · [Roadmap](ROADMAP.md) · [Contribuciones](CONTRIBUTING.md)
 
+## Ayuda a mejorar las animaciones
+
+¿Sabes de animación, haces juegos o escribes Python? Reproduce un GIF y cuéntanos qué cuadros compararías para comprobar el peso de un paso, el agarre de un arma o el impacto de una mordida. Puedes aportar en español o inglés. [Ver los GIF](#animaciones-revisadas) · [Proponer una idea](https://github.com/brayan-carlo/tower-sprite-pipeline/discussions/3)
+
+Para contribuir con código o probar la instalación, elige una tarea que puedas reproducir sin FAL. [Tareas abiertas](https://github.com/brayan-carlo/tower-sprite-pipeline/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22help%20wanted%22) · [Cómo enviar un cambio](CONTRIBUTING.md)
+
 ## Cómo pedir una animación
 
 Adjunta el PNG en Codex e indica la acción y la vista. Prueba con alguno de estos pedidos.
